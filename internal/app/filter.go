@@ -182,6 +182,36 @@ func (a *App) crtEffect() (shader.Effect, bool) {
 	if a.cfg.FilterLevel == "off" {
 		return shader.Effect{}, false
 	}
+	mbz := a.cfg.FilterPreset == "mbz"
+	if mbz {
+		if a.mbzShader == nil {
+			sh, err := shader.Compile(mbzScreenSrc)
+			if err != nil {
+				a.status = "滤镜无法编译：" + err.Error()
+				return shader.Effect{}, false
+			}
+			a.mbzShader = sh
+		}
+		u := map[string]any{
+			"PIC_SIZE":    float64(a.value("PIC_SIZE")),
+			"PAD_Y":       float64(a.value("PAD_Y")),
+			"INT_TOL":     float64(a.value("INT_TOL")),
+			"INT_SCALE":   float64(a.value("INT_SCALE")),
+			"GAMMA_INPUT": 2.4,
+		}
+		aspect := a.pictureRatio()
+		if aspect <= 0 && a.gameBmp != nil {
+			if bw, bh := ui.ImageSize(a.gameBmp); bw > 0 && bh > 0 {
+				aspect = bw / bh
+			}
+		}
+		u["GAME_ASPECT"] = float64(aspect)
+		return a.mbzShader.Effect(shader.Options{
+			Uniforms:        u,
+			Images:          [4]*ui.Bitmap{a.gameBmp},
+			MaxSampleOffset: ui.Point{X: 1, Y: 1},
+		}), true
+	}
 	if a.fxShader == nil {
 		sh, err := shader.Compile(crtShaderSrc)
 		if err != nil {
@@ -978,8 +1008,8 @@ func (a *App) filterPanel(c *ui.Context, t *ui.Theme) {
 			ui.Row(c).Height(filterSwitchH).AlignItems(ui.Center).Gap(8).Children(func() {
 				ui.Text(c, "滤镜").FontSize(11).FontWeight(600).
 					TextColor(t.Text.Alpha(0.9)).SingleLine()
-				ui.Text(c, filterName(a.cfg.FilterLevel)).FontSize(10).
-					TextColor(t.TextMuted).SingleLine()
+				a.presetChip(c, t, "脑浆油条", "phos")
+				a.presetChip(c, t, "Mega Bezel", "mbz")
 				ui.Box(c).Grow(1)
 				a.filterSwitch(c, t, on)
 			})
@@ -1082,6 +1112,37 @@ func (a *App) tuneAction(f func() error) {
 		return
 	}
 	a.tuneNote = ""
+}
+
+// filterPresetKey is the look the panel is on: "mbz" for the Mega Bezel screen,
+// "phos" for 脑浆油条's own.
+func (a *App) filterPresetKey() string {
+	if a.cfg.FilterPreset == "mbz" {
+		return "mbz"
+	}
+	return "phos"
+}
+
+// presetChip is one of the two plates at the top of the panel: clicking it puts
+// the filter on that look, and the lit one is the look being drawn.
+func (a *App) presetChip(c *ui.Context, t *ui.Theme, label, key string) {
+	on := a.filterPresetKey() == key
+	b := ui.ButtonBase(c).Width(84).Height(20).Radius(10).Center().
+		Material(glass.Glass{Clarity: 0.78, Tint: ui.Hex("#ffffff10")}).
+		Border(1, ui.Hex("#ffffff24"))
+	if on {
+		b.Material(glass.Glass{Clarity: 0.78, Tint: ui.Hex("#e8763a2e")}).
+			Border(1, ui.Hex("#e8763aa6"))
+	} else if b.Hovered() {
+		b.Border(1, ui.Hex("#ffffff4d"))
+	}
+	b.Children(func() {
+		ui.Text(c, label).FontSize(9.5).TextColor(t.Text.Alpha(0.9)).SingleLine()
+	})
+	if b.Clicked() && !on {
+		a.cfg.FilterPreset = key
+		a.saveConfig()
+	}
 }
 
 // filterSwitch is the one on/off control above the group: the look on keeps the

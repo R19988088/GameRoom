@@ -990,3 +990,19 @@ db 的 `sim` 表都已换，mesen 的 dll 仍留在 cores 里）。`fceumm`/`nes
   这一局永远存不上。改 GET_VARIABLE 覆盖无效（实测 `var: mame_auto_save -> disabled` 后照样报），
   要消掉只能改那份 opt/ini。
 
+
+## 滤镜的两套版本（2026-11-26）
+
+- 面板顶部 `滤镜` 那一行有两个圆片：`脑浆油条`（`phos`，原来的 PhosphorLine 单 pass）和 `Mega Bezel`（`mbz`）。选谁存
+  `config.json` 的 `filterPreset`，空/其他值都是 `phos`；`FilterLevel=off` 仍然整条不起作用。
+- `mbz` 在 `internal/app/mbz_screen.go`，是把 `MBZ__2__ADV-GLASS__GDV.slangp` 里的
+  `shaders/guest/hsm-crt-guest-advanced.inc`（第 30 pass）和 `shaders/base/post-crt-prep.inc`（第 32 pass）逐式搬进
+  Kage 的**一个** LayerEffect：2D 曲率（`HSM_GetCrtPiCurvedCoord`/`HSM_Get2DCurvedCoord`）、6 tap 锐化权重、
+  `sw0` 束形+双线混合、`HSM_GetCornerMask` 的管面/屏幕遮罩、`HSM_GetScreenVignetteFactor` 暗角。参数是 slangp 的
+  真值（角半径 10、内角 100→1、黑边 -7→-0.049、暗角 20→40 / 4→0.04、gamma2.4、`h_sharp`5.2 等），写在文件头的注释里。
+- 屏幕尺寸/位置**不跟** MBZ 的非整数比例参数走：还是 `PIC_SIZE` / `PAD_Y` / `INT_SCALE` 那套，MBZ 只负责画面内的光影。
+- 第 32 pass 走的是 `IS_NO_REFLECT_PRESET` 那一支（`out_color.rgb *= tube_diffuse_mask`），管外是黑的；带镜像的玻璃带要等
+  33–38（`linearize-crt`→`blur-outside-screen-h/v`→`blur9x9` 128/12→`reflection-glass`）接上，`reflection.inc` 依赖
+  `HSM_GetBezelCoords`/InfoCache，还没搬。第 31 pass `hsm-deconvergence` 默认 `GDV_DECONVERGENCE_ON=0`，暂时整条跳过。
+- 验收不看眼睛：`internal/app/mbz_draw_test.go` 在 CPU 上渲一张 320×180，检查管内有画面、相邻行不同（有扫描线），并把帧
+  写到 `%TEMP%\mbz_screen.png`；`TestMBZScreenCompiles` 只查编译。

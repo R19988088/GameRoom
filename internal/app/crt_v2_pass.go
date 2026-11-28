@@ -50,21 +50,27 @@ func bw4(x float) vec4 {
 	return vec4(wx, wy, wz, ww) / 6.0
 }
 
-// sampP is that pass' texture(PhosphorLine, uv): pass 1's own output, the picture
-// with its beam, scanlines and mask already on it.
-func sampP(uv vec2) vec3 {
-	return image0Sample(uv).rgb
-}
-
-// sampS is texture(Source, uv): pass 3, the diffusion pair's output, which is
-// what PP-reflex reflects in the bezel.
-func sampS(uv vec2) vec3 {
-	return image1Sample(uv).rgb
+// sampled is that pass' texture() at a point of the picture's own pixels: linear
+// between the texels, clamped at its edges, which is what PP's sampler does when
+// the reflection reads past the frame.
+func sampled(np vec2, isz vec2) vec3 {
+	n := clamp(np, vec2(0.0, 0.0), isz-vec2(1.0, 1.0))
+	ix := floor(n.x)
+	iy := floor(n.y)
+	fx := n.x - ix
+	fy := n.y - iy
+	c00 := image0At(vec2(ix, iy)).xyz
+	c10 := image0At(vec2(ix+1.0, iy)).xyz
+	c01 := image0At(vec2(ix, iy+1.0)).xyz
+	c11 := image0At(vec2(ix+1.0, iy+1.0)).xyz
+	top := c00*(1.0-fx) + c10*fx
+	bot := c01*(1.0-fx) + c11*fx
+	return top*(1.0-fy) + bot*fy
 }
 
 // beamPP is PP's c(): the picture read between the core's lines, mixed as that
-// filter mixes a pair of lines. d is in PhosphorLine's own pixels, e its 1/size.
-func beamPP(d vec2, e vec2) vec3 {
+// filter mixes a pair of lines.
+func beamPP(d vec2, isz vec2) vec3 {
 	d.y = d.y - 0.5
 	fy := d.y - floor(d.y)
 	d.y = d.y - fy
@@ -72,8 +78,8 @@ func beamPP(d vec2, e vec2) vec3 {
 	cc := vec2(d.y-0.5, d.y+1.5)
 	s := vec2(f.x+f.y, f.z+f.w)
 	g := cc + vec2(f.y, f.w)/s
-	h := sampP(vec2(d.x, g.x)*e)
-	j := sampP(vec2(d.x, g.y)*e)
+	h := sampled(vec2(d.x, g.x), isz)
+	j := sampled(vec2(d.x, g.y), isz)
 	sy := s.x / (s.x + s.y)
 	return mix(j, h, vec3(sy))
 }
@@ -193,12 +199,12 @@ func LayerEffect(pos vec2) vec4 {
 	nn.y = nn.y / VPW
 
 	oo := (mm + vec2(0.5, 0.5)) * isz
-	ppc := beamPP(oo, vec2(1.0/isz.x, 1.0/isz.y))
+	ppc := beamPP(oo, isz)
 	pp := ppc * ppc
 
 	// Source, the diffusion pass' output, read at 0.957 and squared back into the
 	// lines exactly as that pass adds it.
-	qq := sampS(nn*0.957 + vec2(0.5, 0.5))
+	qq := sampled((nn*0.957 + vec2(0.5, 0.5))*isz, isz)
 	qq = qq * qq
 	rr := DIFFUSION * DIFFUSION * LINE_THICKNESS
 	pp = pp + qq*rr
@@ -259,7 +265,7 @@ func LayerEffect(pos vec2) vec4 {
 		ccc = ccc * 0.95
 		ccc = ccc * ddd
 		ccc = ccc + vec2(0.5, 0.5)
-		iii := sampS(ccc)
+		iii := sampled(ccc*isz, isz)
 		iii = iii * iii
 		jjj := REFLECTION * REFLECTION
 		zz = mix(zz, iii*jjj, vec3(clamp(max(hhh.x, hhh.y), 0.0, 1.0)))
@@ -293,7 +299,7 @@ func LayerEffect(pos vec2) vec4 {
 				eee.x = eee.x / aaa
 				eee = eee * ddd
 				eee = eee + vec2(0.5, 0.5)
-				iii2 := sampS(eee)
+				iii2 := sampled(eee*isz, isz)
 				iii2 = iii2 * (1.0 + pow(rrr.x*rrr.y, 2.0))
 				iii2 = iii2 * iii2
 

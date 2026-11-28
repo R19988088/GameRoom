@@ -333,6 +333,9 @@ func LayerEffect(pos vec2) vec4 {
 		// The corner itself: farthest from the picture's rim at the notch's own
 		// point, nothing left of it at the notch's edge. Glass in a corner is the
 		// one place light does not come back to, so it goes dark by B_CORNER.
+		// The corners sit in the same shade the faces do: the light comes from above,
+		// so the two lower corners are the darker pair.
+		dirShade := 1.0 - 0.58*clamp((fuv.y-0.5)*2.0, 0.0, 1.0)
 		deep := clamp(1.0 - eeeD/mmm, 0.0, 1.0)
 		zz = zz * (1.0 - clamp(B_CORNER, 0.0, 1.0)*0.92*deep*deep)
 
@@ -348,6 +351,7 @@ func LayerEffect(pos vec2) vec4 {
 		dirx := (eee.x - lll.x) / max(eeeD, 1e-4)
 		diry := (eee.y - lll.y) / max(eeeD, 1e-4)
 		seamW = seamW * clamp(8.0*dirx*diry, 0.0, 1.0)
+		seamW = seamW * dirShade
 		if seamW > 0.0 {
 			cq := eee * 0.95
 			cq.x = cq.x / aaa

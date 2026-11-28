@@ -196,6 +196,20 @@ func LayerEffect(pos vec2) vec4 {
 	var dirShifted vec2 = crease - perp*(wCrease*0.5)
 	var distShifted float = distLine(shifted.x, shifted.y, 1.0, dirShifted.y/dirShifted.x, 0.0)
 
+	// ---- the corner fold: corners darken, the fold line keeps a specular ----
+	// The crease runs at 45 degrees through each corner box, where |x| - 0.5
+	// equals |y| - 0.5. Away from that line the corner wedge drops into shadow;
+	// on it the fold is facing the light and carries a glossy line.
+	var cxr float = clamp(abs(tctr.x)*2.0, 0.0, 1.0)
+	var cyr float = clamp(abs(tctr.y)*2.0, 0.0, 1.0)
+	var cornerW float = smoothstep(0.45, 0.92, cxr)*smoothstep(0.45, 0.92, cyr)
+	var cdF float = abs(ocw.x - ocw.y)*0.7071
+	var cwid float = wCrease*0.5 + 0.0015
+	var cr float = clamp(cdF/cwid, 0.0, 1.0)
+	var cornerGate float = cornerW*outsideTube
+	var creaseRidge float = (1.0-smoothstep(0.0, 0.35, cr))*cornerGate
+	var cornerWedge float = smoothstep(0.35, 1.0, cr)*cornerGate
+
 	var topHalf float = smoothstep(0.55, 0.5, tcur.y)
 	var tbvs float = 1.0
 	if dot(norm2(shifted), norm2(dirShifted)) > 0.0 {
@@ -292,6 +306,8 @@ func LayerEffect(pos vec2) vec4 {
 	var sidesCol float = 1.0 * 1.0 * 0.3 * baseNoise
 	var albedo float = mix(sidesCol, topCol, topMask)
 	albedo = mix(albedo, botCol, bottomMask)
+	// The corner wedges sit in their own shadow: the surface turns away there.
+	albedo = albedo*(1.0 - 0.62*cornerWedge)
 
 	// The plate's own highlights: 0.2 top / 0.3 bottom / 0.2 sides over width
 	// 0.25 with a 0.5 quadratic control, and the edge set over width 0.8 with a
@@ -337,7 +353,10 @@ func LayerEffect(pos vec2) vec4 {
 	var ao float = 1.0 - 0.60*smoothstep(0.02, 0.20, clamp(frameS, 0.0, 1.0))
 	var sheen float = grazing*0.20*ao
 
-	var plate float = albedo*diffuse*ao + spec*(0.12 + 2.4*albedo) + sheen*(0.04 + 1.7*albedo)
+	// The slab is dark glass over the picture; the reflection supplies the
+	// colour, so the frame's own light stays low and the highlights read.
+	var body float = albedo*diffuse*ao + sheen*(0.04 + 1.7*albedo)
+	var plate float = body*0.42 + spec*(0.12 + 2.4*albedo) + 0.34*creaseRidge
 	plate = plate + bhm*0.35
 
 	// The seam between screen and plate: a static specular line shaped by the

@@ -100,11 +100,11 @@ func TestMBZBezelPlate(t *testing.T) {
 	t.Logf("edge=%d top=%.3f bottom=%.3f left=%.3f right=%.3f seam=%.3f plate=%.3f corner=%.3f..%.3f",
 		edge, top, bottom, left, right, seam, plateFurtherOut, cMin, cMax)
 
-	if top < 0.10 || top > 0.45 {
-		t.Fatalf("top of the plate is %.3f, expected the 0.5x brightness band", top)
+	if top < 0.06 || top > 0.35 {
+		t.Fatalf("top of the plate is %.3f, expected the dark 0.5x band", top)
 	}
-	if bottom < 0.30 || bottom > 0.80 {
-		t.Fatalf("bottom of the plate is %.3f, expected the 2.0x brightness band", bottom)
+	if bottom < 0.12 || bottom > 0.55 {
+		t.Fatalf("bottom of the plate is %.3f, expected the 2.0x band", bottom)
 	}
 	if bottom < top*1.3 {
 		t.Fatalf("bottom %.3f is not brighter than top %.3f: the top/bottom multiplier is lost", bottom, top)
@@ -115,14 +115,23 @@ func TestMBZBezelPlate(t *testing.T) {
 		t.Fatalf("bottom %.3f / top %.3f is only %.1fx apart in linear light, expected the 4x albedo",
 			bottom, top, lin(bottom)/lin(top))
 	}
-	if left < 0.15 || left > 0.65 || right < 0.15 || right > 0.65 {
+	if left < 0.10 || left > 0.45 || right < 0.10 || right > 0.45 {
 		t.Fatalf("sides are %.3f/%.3f, expected the 1.0x brightness band", left, right)
 	}
 	if seam < plateFurtherOut*1.15 {
 		t.Fatalf("seam %.3f is not brighter than the plate at %.3f: the specular line is missing", seam, plateFurtherOut)
 	}
-	if cMax < cMin*1.10 {
-		t.Fatalf("corner is flat (%.3f..%.3f): the diagonal crease is missing", cMin, cMax)
+	// The corner fold: the wedge falls into shadow while the fold line itself
+	// carries a specular. Darker than the side, and a bright line inside it.
+	sideAvg := (left + right) * 0.5
+	if cMin > sideAvg*0.85 {
+		t.Fatalf("corner wedge %.3f is not darker than the side %.3f: the fold casts no shadow", cMin, sideAvg)
+	}
+	if cMax < cMin*2.5 {
+		t.Fatalf("corner is flat (%.3f..%.3f): the fold's specular line is missing", cMin, cMax)
+	}
+	if cMax < seam*0.9 {
+		t.Fatalf("corner fold peaks at %.3f, the seam line is %.3f: the fold is not lit like a fold", cMax, seam)
 	}
 	// The bevel has to fall away outwards: the lip just outside the seam is the
 	// brightest part of the frame, the far edge is the darkest.

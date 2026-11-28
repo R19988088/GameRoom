@@ -6,6 +6,10 @@ package app
 //
 // This is the five passes F00_PhosphorLineReflex(Base).slangp names, in that
 // order, with the scales it names.
+//
+// One rule of the engine shapes this file: a pass is made right after the pass
+// before it has painted, never up front, because that is when the canvas it reads
+// holds its pixels.
 
 import (
 	"math"
@@ -50,7 +54,19 @@ func (a *App) crtV2Shaders5() *crtV2Shaders {
 		a.v2ChainFail = true
 		return nil
 	}
-	if s.pl, err = shader.Compile(crtPlSrc); err != nil {
+	plSrc := crtPlSrc
+	if os.Getenv("PHOSV2_PLCOPY") == "1" {
+		// Debug: a plain copy in place of phosphor-line, to separate a dead canvas
+		// read from a pass that multiplies itself away.
+		plSrc = `package main
+
+func LayerEffect(pos vec2) vec4 {
+	uv := pos / rectSize()
+	return image0Sample(uv)
+}
+`
+	}
+	if s.pl, err = shader.Compile(plSrc); err != nil {
 		a.status = "滤镜无法编译：" + err.Error()
 		a.v2ChainFail = true
 		return nil
@@ -94,13 +110,11 @@ func (a *App) crtV2Chain(pw, ph, iszW, iszH int) *crtV2Chain {
 // phosV2Ready is whether the five-pass chain, rather than the single pass, should
 // draw this frame.
 func (a *App) phosV2Ready() bool {
-	//Off by default: the five-pass chain still renders an empty frame, while the
-	//single-pass PP-reflex path (crtV2Src) is verified. Set GAMEROOM_PHOS_CHAIN=1
-	//to drive the chain while that is being worked out.
+	// Off by default while the chain is being brought up: the single-pass
+	// PP-reflex path (crtV2Src) is what ships. GAMEROOM_PHOS_CHAIN=1 drives it.
 	if os.Getenv("GAMEROOM_PHOS_CHAIN") != "1" {
 		return false
 	}
-
 	return !a.v2ChainFail && a.cfg.FilterPreset == "phos2" && a.cfg.FilterLevel != "off" && a.gameBmp != nil
 }
 
@@ -141,8 +155,11 @@ func (a *App) paintPhosV2(p *ui.Painter, w, h float32) {
 	}
 	curveX := float64(a.value("CURVE_X"))
 	curveY := float64(a.value("CURVE_Y"))
+	tol := float64(a.value("INT_TOL"))
+	intScale := float64(a.value("INT_SCALE"))
+	gamma := float64(a.value("GAMMA"))
 
-	// --- pass 0: color-adjust, at the core's size -----------------------------
+	// --- pass 0: color-adjust, at the core's size ------------------------------
 	caU := map[string]any{
 		"NTSCintensity": float64(a.value("NTSCintensity")),
 		"BLK":           float64(a.value("BLK")),
@@ -161,25 +178,18 @@ func (a *App) paintPhosV2(p *ui.Painter, w, h float32) {
 		Images:          [4]*ui.Bitmap{a.gameBmp},
 		MaxSampleOffset: ui.Point{X: 1, Y: 1},
 	})
-	if os.Getenv("PHOSV2_SHOW") == "ca" {
-		// Straight onto the frame, no canvas, to tell a dead canvas from a dead pass.
-		caFx.PaintEffect(p, ui.Rect{W: w, H: h}, ch.blankPL, ui.Point{})
-		return
-	}
-	if os.Getenv("PHOSV2_SHOW") == "cacv" {
-		ch.ca.Draw(p, func(cp *ui.Painter) {
-			caFx.PaintEffect(cp, ui.Rect{W: float32(iszW), H: float32(iszH)}, ch.blankCA, ui.Point{})
-		})
+	ch.ca.Draw(p, func(cp *ui.Painter) {
+		caFx.PaintEffect(cp, ui.Rect{W: float32(iszW)/s, H: float32(iszH)/s}, ch.blankCA, ui.Point{})
+	})
+	if dbg := os.Getenv("PHOSV2_SHOW"); dbg == "ca" || dbg == "cacv" {
 		p.Image(ch.ca.Bitmap(), ui.Rect{W: w, H: h}, ui.FillBox)
 		return
 	}
 
-	// --- pass 1: phosphor-line, at the window's size --------------------------
+	// --- pass 1: phosphor-line, at the window's size ---------------------------
 	// vParameter and vParameter2 by phosphor-line's own vertex formulas.
 	pv := float64(ph) / float64(iszH)
 	q := pv * picScaleY
-	tol := float64(a.value("INT_TOL"))
-	intScale := float64(a.value("INT_SCALE"))
 	hh := 0.0
 	if q <= 4.0 {
 		hh = 1.0
@@ -198,7 +208,7 @@ func (a *App) paintPhosV2(p *ui.Painter, w, h float32) {
 	pd := delta[int(math.Min(p2z, 7.0))-3]
 
 	plU := map[string]any{
-		"GAMMA":           float64(a.value("GAMMA")),
+		"GAMMA":           gamma,
 		"LINE_PITCH_COEF": float64(a.value("LINE_PITCH_COEF")),
 		"LINE_THICKNESS":  float64(a.value("LINE_THICKNESS")),
 		"LINE_OPACITY":    float64(a.value("LINE_OPACITY")),
@@ -221,12 +231,19 @@ func (a *App) paintPhosV2(p *ui.Painter, w, h float32) {
 	plFx := sh.pl.Effect(shader.Options{
 		Uniforms:        plU,
 		Images:          [4]*ui.Bitmap{ch.ca.Bitmap()},
-		MaxSampleOffset: ui.Point{X: 48, Y: 48},
+		MaxSampleOffset: ui.Point{X: 8, Y: 8},
 	})
+	ch.pl.Draw(p, func(cp *ui.Painter) {
+		plFx.PaintEffect(cp, ui.Rect{W: float32(pw)/s, H: float32(ph)/s}, ch.blankPL, ui.Point{})
+	})
+	if os.Getenv("PHOSV2_SHOW") == "pl" {
+		p.Image(ch.pl.Bitmap(), ui.Rect{W: w, H: h}, ui.FillBox)
+		return
+	}
 
-	// --- pass 2: diffusion-h, at 320×240 --------------------------------------
+	// --- pass 2: diffusion-h, at 320×240 ---------------------------------------
 	dhU := map[string]any{
-		"GAMMA": float64(a.value("GAMMA")),
+		"GAMMA": gamma,
 		"DHG":   1.6 * float64(ph) / (float64(diffusionW) * float64(pw)),
 	}
 	dhFx := sh.dh.Effect(shader.Options{
@@ -234,14 +251,28 @@ func (a *App) paintPhosV2(p *ui.Painter, w, h float32) {
 		Images:          [4]*ui.Bitmap{ch.ca.Bitmap()},
 		MaxSampleOffset: ui.Point{X: 8, Y: 8},
 	})
+	ch.dh.Draw(p, func(cp *ui.Painter) {
+		dhFx.PaintEffect(cp, ui.Rect{W: diffusionW / s, H: diffusionH / s}, ch.blankD, ui.Point{})
+	})
+	if os.Getenv("PHOSV2_SHOW") == "dh" {
+		p.Image(ch.dh.Bitmap(), ui.Rect{W: w, H: h}, ui.FillBox)
+		return
+	}
 
-	// --- pass 3: diffusion-v, at 320×240 --------------------------------------
+	// --- pass 3: diffusion-v, at 320×240 ---------------------------------------
 	dvU := map[string]any{"DVE": 1.6 / float64(diffusionW)}
 	dvFx := sh.dv.Effect(shader.Options{
 		Uniforms:        dvU,
 		Images:          [4]*ui.Bitmap{ch.dh.Bitmap()},
 		MaxSampleOffset: ui.Point{X: 8, Y: 8},
 	})
+	ch.dv.Draw(p, func(cp *ui.Painter) {
+		dvFx.PaintEffect(cp, ui.Rect{W: diffusionW / s, H: diffusionH / s}, ch.blankD, ui.Point{})
+	})
+	if os.Getenv("PHOSV2_SHOW") == "dv" {
+		p.Image(ch.dv.Bitmap(), ui.Rect{W: w, H: h}, ui.FillBox)
+		return
+	}
 
 	// --- pass 4: PP-reflex, over the window, from pass 1 and pass 3 ------------
 	ppU := map[string]any{}
@@ -291,58 +322,5 @@ func (a *App) paintPhosV2(p *ui.Painter, w, h float32) {
 		Images:          [4]*ui.Bitmap{ch.pl.Bitmap(), ch.dv.Bitmap()},
 		MaxSampleOffset: ui.Point{X: 48, Y: 48},
 	})
-
-	ch.ca.Draw(p, func(cp *ui.Painter) {
-		caFx.PaintEffect(cp, ui.Rect{W: float32(iszW), H: float32(iszH)}, ch.blankCA, ui.Point{})
-	})
-	if dbg := os.Getenv("PHOSV2_SHOW"); dbg == "pl" || dbg == "dh" || dbg == "dv" {
-		box := ui.Rect{W: w, H: h}
-		switch dbg {
-		case "pl":
-			ch.pl.Draw(p, func(cp *ui.Painter) {
-				plFx.PaintEffect(cp, ui.Rect{W: float32(pw), H: float32(ph)}, ch.blankPL, ui.Point{})
-			})
-			p.Image(ch.pl.Bitmap(), box, ui.FillBox)
-		case "dh":
-			ch.dh.Draw(p, func(cp *ui.Painter) {
-				dhFx.PaintEffect(cp, ui.Rect{W: diffusionW, H: diffusionH}, ch.blankD, ui.Point{})
-			})
-			p.Image(ch.dh.Bitmap(), box, ui.FillBox)
-		case "dv":
-			ch.dh.Draw(p, func(cp *ui.Painter) {
-				dhFx.PaintEffect(cp, ui.Rect{W: diffusionW, H: diffusionH}, ch.blankD, ui.Point{})
-			})
-			ch.dv.Draw(p, func(cp *ui.Painter) {
-				dvFx.PaintEffect(cp, ui.Rect{W: diffusionW, H: diffusionH}, ch.blankD, ui.Point{})
-			})
-			p.Image(ch.dv.Bitmap(), box, ui.FillBox)
-		}
-		return
-	}
-	ch.pl.Draw(p, func(cp *ui.Painter) {
-		plFx.PaintEffect(cp, ui.Rect{W: float32(pw), H: float32(ph)}, ch.blankPL, ui.Point{})
-	})
-	ch.dh.Draw(p, func(cp *ui.Painter) {
-		dhFx.PaintEffect(cp, ui.Rect{W: diffusionW, H: diffusionH}, ch.blankD, ui.Point{})
-	})
-	ch.dv.Draw(p, func(cp *ui.Painter) {
-		dvFx.PaintEffect(cp, ui.Rect{W: diffusionW, H: diffusionH}, ch.blankD, ui.Point{})
-	})
-	ppFx.PaintEffect(p, ui.Rect{W: w, H: h}, ch.pl.Bitmap(), ui.Point{})
-
-	// PHOSV2_SHOW=ca|pl|dh|dv shows one pass instead of the frame, so a black
-	// frame can be traced to the pass that produced it.
-	if dbg := os.Getenv("PHOSV2_SHOW"); dbg != "" {
-		box := ui.Rect{W: w, H: h}
-		switch dbg {
-		case "ca":
-			p.Image(ch.ca.Bitmap(), box, ui.FillBox)
-		case "pl":
-			p.Image(ch.pl.Bitmap(), box, ui.FillBox)
-		case "dh":
-			p.Image(ch.dh.Bitmap(), box, ui.FillBox)
-		case "dv":
-			p.Image(ch.dv.Bitmap(), box, ui.FillBox)
-		}
-	}
+	ppFx.PaintEffect(p, ui.Rect{W: w, H: h}, ch.blankPL, ui.Point{})
 }

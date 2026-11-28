@@ -39,8 +39,12 @@ func LayerEffect(pos vec2) vec4 {
 
 	tt := ui.NewTester(func(c *ui.Context) {
 		ui.Box(c).Size(w, h).Draw(func(p *ui.Painter, r ui.Rect) {
+			af := cp.Effect(shader.Options{
+				Images:          [4]*ui.Bitmap{redBmp},
+				MaxSampleOffset: ui.Point{X: 1, Y: 1},
+			})
 			a.Draw(p, func(ap *ui.Painter) {
-				ap.Image(redBmp, ui.Rect{W: w, H: h}, ui.FillBox)
+				af.PaintEffect(ap, ui.Rect{W: w, H: h}, redBmp, ui.Point{})
 			})
 			bfx := cp.Effect(shader.Options{
 				Images:          [4]*ui.Bitmap{a.Bitmap()},

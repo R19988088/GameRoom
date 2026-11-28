@@ -55,7 +55,7 @@ func TestCRTV2Corner(t *testing.T) {
 		}
 		fx, ok := a.crtEffect(w, h)
 		if !ok {
-			t.Fatal("the effect did not build")
+			t.Fatal("the effect did not build: " + a.status)
 		}
 		tt := ui.NewTester(func(c *ui.Context) {
 			ui.Box(c).Size(w, h).Children(func() {

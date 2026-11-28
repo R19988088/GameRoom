@@ -179,6 +179,7 @@ type App struct {
 	gameFrames   int
 	crt          crtParams
 	fxShader     *shader.Shader
+	fxV2Shader   *shader.Shader
 	mbzShader    *shader.Shader
 	// The glass chain's compiled passes and its canvases: 30/32, 33, 34, 35,
 	// 36, 37, then 38 over the window. mbzGlassFail takes the app back to the

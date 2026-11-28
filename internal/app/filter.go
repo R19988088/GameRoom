@@ -216,6 +216,79 @@ func (a *App) crtEffect(w, h float32) (shader.Effect, bool) {
 			MaxSampleOffset: ui.Point{X: 1, Y: 1},
 		}), true
 	}
+	if a.cfg.FilterPreset == "phos2" {
+		// 脑浆油条v2 runs PP-reflex's own pass, whole: its warps, its four-tap beam,
+		// its diffusion add, its aperture mask, its reflection and crease, and the
+		// 1/2.2 at the end.
+		if a.fxV2Shader == nil {
+			sh, err := shader.Compile(crtV2Src)
+			if err != nil {
+				a.status = "滤镜无法编译：" + err.Error()
+				return shader.Effect{}, false
+			}
+			a.fxV2Shader = sh
+		}
+		u := map[string]any{}
+		for _, k := range knobs {
+			u[uniformName(k.key)] = float64(a.value(k.key))
+		}
+		u["B_CORNER"] = float64(a.value("B_CORNER"))
+		u["FILLET_D"] = float64(a.value("FILLET_D"))
+		u["PIC_SCALE_X"] = float64(a.value("PIC_SCALE_X"))
+		u["PIC_SCALE_Y"] = float64(a.value("PIC_SCALE_Y"))
+		// vParameter, by PP-reflex's own vertex formulas: the line scale, the mask
+		// period, and the two picture scales the reflection is read through.
+		iszW, iszH := ui.ImageSize(a.gameBmp)
+		if iszH <= 0 {
+			iszH = 1
+		}
+		psclY := float64(a.value("PIC_SCALE_Y"))
+		if psclY == 0 {
+			psclY = 1
+		}
+		// ff is PhosphorLineSize.y over OriginalSize.y: how many screen rows one
+		// core line is drawn at.
+		ff := float64(h) / float64(iszH)
+		gg := ff * psclY
+		hh := 0.0
+		if gg <= 4.0 {
+			hh = 1.0
+		}
+		tol := float64(a.value("INT_TOL"))
+		ii := math.Max(math.Floor(gg*(1.0+tol*hh)), 1.0)
+		jj := ii / ff
+		ll := jj - 1.0
+		if !(ll > 0.0 && ll < tol*hh) {
+			ll = 0.0
+		}
+		kk := jj - ll
+		u["VPY"] = kk / psclY
+		asl := math.Max(ii, gg)
+		ssp := float64(a.value("ss"))
+		vpx := math.Floor(asl*0.6*ssp + 0.5)
+		if asl < 3.0 {
+			vpx = math.Ceil(asl * ssp)
+		}
+		if vpx < 2.0 {
+			vpx = 2.0
+		}
+		u["VPX"] = vpx
+		u["VPW"] = psclY * (1.0 + ll)
+		if float64(a.value("INT_SCALE")) > 0.25 {
+			u["VPW"] = jj
+		}
+		u["VPZ"] = float64(a.value("PIC_SCALE_X"))
+		if float64(a.value("INT_SCALE")) > 0.75 {
+			u["VPZ"] = u["VPW"]
+		}
+		u["GAME_ASPECT"] = float64(a.pictureRatio())
+		_ = iszW
+		return a.fxV2Shader.Effect(shader.Options{
+			Uniforms:        u,
+			Images:          [4]*ui.Bitmap{a.gameBmp},
+			MaxSampleOffset: ui.Point{X: 1, Y: 1},
+		}), true
+	}
 	if a.fxShader == nil {
 		sh, err := shader.Compile(crtShaderSrc)
 		if err != nil {

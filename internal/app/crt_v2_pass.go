@@ -1,0 +1,317 @@
+package app
+
+// crtV2Src is 脑浆油条's PP-reflex v2.0 pass, transcribed from
+// PhosphorLine-2.0/shaders_slang/phosphor-line v2.0/passes/PP-reflex.slang, line
+// for line: b()/c()/k()/t()/w()/aa()/bb()/ee() are that file's own helpers, and the
+// fragment main is its own body in its own order — warp, PhosphorLine's four-tap
+// beam read, the diffusion add, the aperture mask, the flat-side reflection, the
+// corner crease, and the 1/2.2 at the end.
+//
+// Two things a single pass cannot carry are computed the way the vertex stage
+// computes them and handed in as VPX/VPY/VPZ/VPW; and Source, which that pass
+// reads as the diffusion texture, is here the picture itself, since this port runs
+// in one pass rather than after diffusion-h/diffusion-v.
+const crtV2Src = `package main
+
+var CORNER float
+var CPOY float
+var LINE_THICKNESS float
+var PIC_SCALE_X float
+var PIC_SCALE_Y float
+var INT_TOL float
+var INT_SCALE float
+var CURVE_X float
+var CURVE_Y float
+var MASK_INTENSITY float
+var MASK_TYPE float
+var SS float
+var DIFFUSION float
+var DIFF_OVEREXP float
+var REFLECTION float
+var E_OFFSET float
+var B_CORNER float
+var FILLET_D float
+
+// PP-reflex's vParameter, from its vertex stage: .x the mask period, .y the line
+// scale, .z/.w the picture scale the reflection is read through.
+var VPX float
+var VPY float
+var VPZ float
+var VPW float
+
+// bw4 is PP's b(x): the four weights of its vertical reconstruction filter.
+func bw4(x float) vec4 {
+	x2 := x * x
+	x3 := x2 * x
+	wx := 3.0*x2 - x3 - 3.0*x + 1.0
+	wy := 3.0*x3 - 6.0*x2 + 4.0
+	wz := 3.0*x2 - 3.0*x3 + 3.0*x + 1.0
+	ww := x3
+	return vec4(wx, wy, wz, ww) / 6.0
+}
+
+// sampled is that pass' texture() at a point of the picture's own pixels: linear
+// between the texels, clamped at its edges, which is what PP's sampler does when
+// the reflection reads past the frame.
+func sampled(np vec2, isz vec2) vec3 {
+	n := clamp(np, vec2(0.0, 0.0), isz-vec2(1.0, 1.0))
+	ix := floor(n.x)
+	iy := floor(n.y)
+	fx := n.x - ix
+	fy := n.y - iy
+	c00 := image0At(vec2(ix, iy)).xyz
+	c10 := image0At(vec2(ix+1.0, iy)).xyz
+	c01 := image0At(vec2(ix, iy+1.0)).xyz
+	c11 := image0At(vec2(ix+1.0, iy+1.0)).xyz
+	top := c00*(1.0-fx) + c10*fx
+	bot := c01*(1.0-fx) + c11*fx
+	return top*(1.0-fy) + bot*fy
+}
+
+// beamPP is PP's c(): the picture read between the core's lines, mixed as that
+// filter mixes a pair of lines.
+func beamPP(d vec2, isz vec2) vec3 {
+	d.y = d.y - 0.5
+	fy := d.y - floor(d.y)
+	d.y = d.y - fy
+	f := bw4(fy)
+	cc := vec2(d.y-0.5, d.y+1.5)
+	s := vec2(f.x+f.y, f.z+f.w)
+	g := cc + vec2(f.y, f.w)/s
+	h := sampled(vec2(d.x, g.x), isz)
+	j := sampled(vec2(d.x, g.y), isz)
+	sy := s.x / (s.x + s.y)
+	return mix(j, h, vec3(sy))
+}
+
+// warpX is PP's k(): the picture bent across its width only.
+func warpX(m vec2) vec2 {
+	if CURVE_X < 0.005 && CURVE_Y < 0.005 {
+		return m
+	}
+	rx := 1.0 / clamp(CURVE_X*2.0, 0.01, 1.0)
+	ry := 1.0 / clamp(CURVE_Y, 0.01, 1.0)
+	s1x := sin(1.0 / rx)
+	lx0 := (m.x - 0.00001) * 2.0
+	ly0 := (m.y - 0.00001) * 2.0
+	n := lx0 / rx
+	o := ly0 / ry
+	ux := lx0 * lx0 * s1x / sin(n)
+	q := ry * (1.0 - cos(o))
+	r := 1.0 - q*0.3
+	ux = ux / r
+	return vec2(ux*0.5+0.00001, m.y)
+}
+
+// warpY is PP's t(): the picture bent down its height only.
+func warpY(m vec2) vec2 {
+	if CURVE_X < 0.005 && CURVE_Y < 0.005 {
+		return m
+	}
+	cx := clamp(CURVE_X*2.0, 0.01, 1.0)
+	cy := clamp(CURVE_Y, 0.01, 1.0)
+	scx := sin(cx)
+	scy := sin(cy)
+	u := (m.x - 0.00001) * 2.0
+	v := (m.y - 0.00001) * 2.0
+	argx := u * cx
+	argy := v * cy
+	sincx := (u * u * scx) / sin(argx)
+	sincy := (v * v * scy) / sin(argy)
+	p := (1.0 / cx) * (1.0 - cos(sincx*cx))
+	return vec2(m.x, (sincy/(1.0-0.3*p))*0.5+0.00001)
+}
+
+// warpXY is PP's w(): the picture bent about both axes at once.
+func warpXY(m vec2) vec2 {
+	if CURVE_X < 0.005 && CURVE_Y < 0.005 {
+		return m
+	}
+	k := clamp(vec2(CURVE_X*2.0, CURVE_Y), vec2(0.01, 0.01), vec2(1.0, 1.0))
+	s1 := vec2(sin(k.x), sin(k.y))
+	l := (m - vec2(0.00001, 0.00001)) * 2.0
+	arg := l * k
+	s := vec2(sin(arg.x), sin(arg.y))
+	l = s1 * (l * l) / s
+	arg = l * k
+	co := vec2(cos(arg.x), cos(arg.y))
+	x := (1.0 / k) * (vec2(1.0, 1.0) - co)
+	y := vec2(1.0, 1.0) - vec2(x.y, x.x)*0.3
+	l = l / y
+	return l*0.5 + vec2(0.00001, 0.00001)
+}
+
+// aaF is PP's aa(): x mirrored about t with slope s.
+func aaF(x float, t float, s float) float {
+	return (x-t)*s + t
+}
+
+// eeR is PP's ee(): v turned by t quarter turns.
+func eeR(v vec2, t float) vec2 {
+	th := t * 1.5707963267948966
+	c := cos(th)
+	s := sin(th)
+	return vec2(v.x*c-v.y*s, v.x*s+v.y*c)
+}
+
+// bbA is PP's bb(): where the segment A→B crosses the circle at O of radius R, on
+// the quadrant O sits on, or zero when it misses.
+func bbA(A vec2, B vec2, O vec2, R float) vec2 {
+	D := B - A
+	C := A - O
+	a1 := dot(D, D)
+	bq := 2.0 * dot(C, D)
+	cq := dot(C, C) - R*R
+	cc := bq*bq - 4.0*a1*cq
+	if cc < 0.0 {
+		return vec2(0.0, 0.0)
+	}
+	dd := sqrt(cc)
+	t1 := (-bq + dd) / (2.0 * a1)
+	P1 := A + D*t1
+	V1 := P1 - O
+	if t1 >= 0.0 && t1 <= 1.0 && P1.x >= O.x && P1.y >= O.y && abs(sqrt(dot(V1, V1))-R) < 0.0001 {
+		return P1
+	}
+	t2 := (-bq - dd) / (2.0 * a1)
+	P2 := A + D*t2
+	V2 := P2 - O
+	if t2 >= 0.0 && t2 <= 1.0 && P2.x >= O.x && P2.y >= O.y && abs(sqrt(dot(V2, V2))-R) < 0.0001 {
+		return P2
+	}
+	return vec2(0.0, 0.0)
+}
+
+func LayerEffect(pos vec2) vec4 {
+	isz := image0Size()
+	sz := rectSize()
+	mm := pos/sz - vec2(0.5, 0.5)
+	nn := mm
+
+	if INT_SCALE <= 0.25 {
+		mm.y = mm.y * VPY
+		mm = warpY(mm)
+		nn = warpXY(nn)
+	} else {
+		nn = warpX(nn)
+	}
+	nn.x = nn.x / VPZ
+	nn.y = nn.y / VPW
+
+	oo := (mm + vec2(0.5, 0.5)) * isz
+	ppc := beamPP(oo, isz)
+	pp := ppc * ppc
+
+	// Source, the diffusion pass' output, read at 0.957 and squared back into the
+	// lines exactly as that pass adds it.
+	qq := sampled((nn*0.957 + vec2(0.5, 0.5))*isz, isz)
+	qq = qq * qq
+	rr := DIFFUSION * DIFFUSION * LINE_THICKNESS
+	pp = pp + qq*rr
+	pp = pp / (1.0 + rr*(1.0-DIFF_OVEREXP))
+
+	ss := VPX
+
+	tt := floor(pos) + vec2(0.5, 0.5)
+
+	uu := floor(ss*0.5 + 0.1)
+	tt.x = tt.x + floor(tt.y/uu)*uu*MASK_TYPE
+
+	ww := floor(ss*0.5 + 0.5)
+	vxa := mod(tt.x, ss)
+	vxb := mod(tt.x+ww, ss)
+	vv := vec3(vxa, vxb, vxa)
+	xx := vv - vec3(ss, ss, ss) * 0.5
+	vv = abs(xx*2.0 - vec3(0.5, 0.5, 0.5))
+
+	yy := (pp*MASK_INTENSITY + vec3(1.0-MASK_INTENSITY, 1.0-MASK_INTENSITY, 1.0-MASK_INTENSITY)) * ss
+	zz := clamp(yy - vv + vec3(0.5, 0.5, 0.5), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
+	zz = zz * pp / (pp*MASK_INTENSITY + vec3(1.0-MASK_INTENSITY, 1.0-MASK_INTENSITY, 1.0-MASK_INTENSITY))
+
+	// The frame the reflection is read in: one unit is the picture's height.
+	aaa := (sz.x / sz.y)
+	bbb := aaa * 0.5
+	ccc := nn
+	ddd := vec2(1.0, 1.0)
+	if ccc.x < 0.0 {
+		ddd.x = -1.0
+	}
+	if ccc.y < 0.0 {
+		ddd.y = -1.0
+	}
+	ccc.x = ccc.x * aaa
+	if ccc.x < 0.0 {
+		ccc.x = -ccc.x
+	}
+	if ccc.y < 0.0 {
+		ccc.y = -ccc.y
+	}
+	eee := ccc
+	fff := vec2(bbb, 0.5)
+	fff.y = fff.y * (1.0 + CPOY*0.01)
+	ggg := fff + vec2(E_OFFSET*0.01, E_OFFSET*0.01)
+
+	if ccc.x > ggg.x || ccc.y > ggg.y {
+		hhh := (ccc - ggg) * vec2(PIC_SCALE_X, PIC_SCALE_Y) * sz
+
+		if ccc.x > ggg.x {
+			ccc.x = aaF(ccc.x, ggg.x, -1.5)
+		}
+		if ccc.y > ggg.y {
+			ccc.y = aaF(ccc.y, ggg.y, -1.5)
+		}
+
+		ccc.x = ccc.x / aaa
+		ccc = ccc * 0.95
+		ccc = ccc * ddd
+		ccc = ccc + vec2(0.5, 0.5)
+		iii := sampled(ccc*isz, isz)
+		iii = iii * iii
+		jjj := REFLECTION * REFLECTION
+		zz = mix(zz, iii*jjj, vec3(clamp(max(hhh.x, hhh.y), 0.0, 1.0)))
+	}
+
+	kkk := CORNER * 0.1
+	lll := fff - vec2(kkk, kkk)
+	if eee.x > lll.x && eee.y > lll.y {
+		mmm := kkk + E_OFFSET*0.01
+		nnn := sqrt(dot(eee-lll, eee-lll)) - mmm
+		if nnn > 0.0 {
+			ooo := vec2(mmm*5.0, mmm*5.0) * (1.0 - B_CORNER)
+			ppp := lll - eeR(ooo, FILLET_D)
+			qqq := bbA(eee, ppp, lll, mmm)
+			if qqq.x > 0.0 {
+				rrr := (qqq - lll) / mmm
+				sss := qqq - ppp
+				ttt := (rrr - vec2(0.5, 0.5)) * -2.0
+				ttt = ttt * (sqrt(dot(sss, sss)) / sqrt(dot(sss*ttt, sss*ttt)))
+				ttt = ttt * (vec2(1.0, 1.0) + rrr*0.5)
+				eee.x = aaF(eee.x, qqq.x, ttt.x)
+				eee.y = aaF(eee.y, qqq.y, ttt.y)
+				if abs(eee.x) > ggg.x {
+					eee.x = aaF(eee.x, ggg.x, -1.5)
+				}
+				if abs(eee.y) > ggg.y {
+					eee.y = aaF(eee.y, ggg.y, -1.5)
+				}
+
+				eee = eee * 0.95
+				eee.x = eee.x / aaa
+				eee = eee * ddd
+				eee = eee + vec2(0.5, 0.5)
+				iii2 := sampled(eee*isz, isz)
+				iii2 = iii2 * (1.0 + pow(rrr.x*rrr.y, 2.0))
+				iii2 = iii2 * iii2
+
+				aaaa := clamp(nnn*mix(sz.x*PIC_SCALE_X, sz.y*PIC_SCALE_Y, 0.5), 0.0, 1.0)
+
+				iii2 = iii2 * REFLECTION * REFLECTION
+
+				zz = mix(zz, iii2, vec3(aaaa))
+			}
+		}
+	}
+
+	return vec4(pow(zz, vec3(1.0/2.2)), 1.0)
+}
+`

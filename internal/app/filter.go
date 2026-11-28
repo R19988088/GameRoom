@@ -614,6 +614,56 @@ func hitArc(A vec2, B vec2, O vec2, R float) vec2 {
 	return vec2(0.0, 0.0)
 }
 
+// foldV2 is PP-reflex v2's corner block, as that pass runs it: the crease lives
+// inside the picture's own rounded corner (e is the point measured from the
+// middle in height units, always positive), the fold point qqq is where the
+// segment to the fillet's eye crosses that arc, and the fold's slope is the one
+// that keeps the sheet's length across the crease. Returns the colour to lay
+// down in .xyz and the weight PP mixes it by in .w; a zero weight leaves whatever
+// is underneath alone, which is what PP does when the ray misses the arc.
+func foldV2(e vec2, ff vec2, gg vec2, aaa float, sg vec2, isz vec2, eof float, sz vec2) vec4 {
+	kkk := CORNER * 0.1
+	lll := ff - vec2(kkk, kkk)
+	if e.x <= lll.x || e.y <= lll.y {
+		return vec4(0.0, 0.0, 0.0, 0.0)
+	}
+	mmm := kkk + eof
+	nnn := vlen(e-lll) - mmm
+	if nnn <= 0.0 {
+		return vec4(0.0, 0.0, 0.0, 0.0)
+	}
+	ooo := vec2(mmm*5.0, mmm*5.0) * (1.0 - B_CORNER)
+	ppp := lll - rot2v(ooo, FILLET_D)
+	qqq := hitArc(e, ppp, lll, mmm)
+	if qqq.x <= 0.0 {
+		return vec4(0.0, 0.0, 0.0, 0.0)
+	}
+	rrr := (qqq - lll) / mmm
+	sss := qqq - ppp
+	ttt := (rrr - vec2(0.5, 0.5)) * -2.0
+	ttt = ttt * (vlen(sss) / vlen(sss*ttt))
+	ttt = ttt * (vec2(1.0, 1.0) + rrr*0.5)
+	e2 := e
+	e2.x = aaM(e2.x, qqq.x, ttt.x)
+	e2.y = aaM(e2.y, qqq.y, ttt.y)
+	if abs(e2.x) > gg.x {
+		e2.x = aaM(e2.x, gg.x, -1.5)
+	}
+	if abs(e2.y) > gg.y {
+		e2.y = aaM(e2.y, gg.y, -1.5)
+	}
+	e2 = e2 * 0.95
+	e2.x = e2.x / aaa
+	e2 = e2 * sg
+	e2 = e2 + vec2(0.5, 0.5)
+	iii := sampled(e2*isz, isz)
+	iii = iii * (1.0 + pow(rrr.x*rrr.y, 2.0))
+	iii = iii * iii
+	aaaa := clamp(nnn*lerp(sz.x*PIC_SCALE_X, sz.y*PIC_SCALE_Y, 0.5), 0.0, 1.0)
+	iii = iii * (REFLECTION * REFLECTION)
+	return vec4(iii.x, iii.y, iii.z, aaaa)
+}
+
 func LayerEffect(pos vec2) vec4 {
 	size := rectSize()
 	ps := pixelScale()
@@ -728,6 +778,22 @@ func LayerEffect(pos vec2) vec4 {
 	rimy := ey + gp + off
 	mmm := kkk + gp + off
 
+	// PP-reflex v2's own frame, in the units that pass uses: one unit is the
+	// picture's height, fff is the picture's half seen from its middle, ggg the rim
+	// the mirror starts on, eee the point measured in that frame. The corner crease
+	// lives inside fff's rounded corner, so both branches below need these.
+	v2aaa := pw / ph
+	v2sg := vec2(1.0, 1.0)
+	if c.x < 0.0 {
+		v2sg.x = -1.0
+	}
+	if c.y < 0.0 {
+		v2sg.y = -1.0
+	}
+	v2e := vec2(qx/ph, qy/ph)
+	v2ff := vec2(ex/ph, 0.5)
+	v2gg := v2ff + vec2(E_OFFSET*0.01, E_OFFSET*0.01)
+
 	// d is how far outside the picture's cut frame the fragment lies.
 	d := max(qx-ex, qy-ey)
 	corner := false
@@ -738,77 +804,29 @@ func LayerEffect(pos vec2) vec4 {
 
 	if d > 0.0 {
 		if V2 > 0.5 {
-			// PP-reflex, transcribed. One unit is the picture's own height, so the
-			// picture's half width is aaa*0.5 and both axes read the same. zz is the
-			// picture under the glass, black outside this pass' frame.
-			aaa := pw / ph
-			sg := vec2(1.0, 1.0)
-			if c.x < 0.0 {
-				sg.x = -1.0
-			}
-			if c.y < 0.0 {
-				sg.y = -1.0
-			}
-			ccc := vec2(qx/ph, qy/ph)
-			eee := ccc
-			fff := vec2(ex/ph, 0.5)
-			ggg := fff + vec2(E_OFFSET*0.01, E_OFFSET*0.01)
-			zz := vec3(0.0, 0.0, 0.0)
-			if ccc.x > ggg.x || ccc.y > ggg.y {
-				hhh := (ccc - ggg) * vec2(PIC_SCALE_X, PIC_SCALE_Y) * vec2(size.x, size.y)
-				if ccc.x > ggg.x {
-					ccc.x = aaM(ccc.x, ggg.x, -1.5)
+			// PP-reflex, transcribed. The glass starts from the picture's own edge
+			// carried out, which is what PP's Source sample does past the frame, so no
+			// dark band sits between the picture and its reflection.
+			zz := sampled(vec2(clamp(c.x/(2.0*hx)+0.5, 0.0, 1.0), clamp(c.y/(2.0*hy)+0.5, 0.0, 1.0))*isz, isz)
+			if v2e.x > v2gg.x || v2e.y > v2gg.y {
+				hhh := (v2e - v2gg) * vec2(PIC_SCALE_X, PIC_SCALE_Y) * vec2(size.x, size.y)
+				ccc := v2e
+				if ccc.x > v2gg.x {
+					ccc.x = aaM(ccc.x, v2gg.x, -1.5)
 				}
-				if ccc.y > ggg.y {
-					ccc.y = aaM(ccc.y, ggg.y, -1.5)
+				if ccc.y > v2gg.y {
+					ccc.y = aaM(ccc.y, v2gg.y, -1.5)
 				}
-				ccc.x = ccc.x / aaa
+				ccc.x = ccc.x / v2aaa
 				ccc = ccc * 0.95
-				ccc = ccc * sg
+				ccc = ccc * v2sg
 				ccc = ccc + vec2(0.5, 0.5)
 				iii := sampled(ccc*isz, isz)
 				iii = iii * iii
 				zz = blend3(zz, iii*(REFLECTION*REFLECTION), clamp(max(hhh.x, hhh.y), 0.0, 1.0))
 			}
-			kkk := CORNER * 0.1
-			lll := fff - vec2(kkk, kkk)
-			if eee.x > lll.x && eee.y > lll.y {
-				mmm := kkk + E_OFFSET*0.01
-				nnn := vlen(eee-lll) - mmm
-				if nnn > 0.0 {
-					ooo := vec2(mmm*5.0, mmm*5.0) * (1.0 - B_CORNER)
-					ppp := lll - rot2v(ooo, FILLET_D)
-					qqq := hitArc(eee, ppp, lll, mmm)
-					if qqq.x > 0.0 {
-						// The crease: the fragment is folded about the point the fillet
-						// puts it on, by a slope that differs per axis, which is what
-						// streaks the corner instead of copying the frame round.
-						rrr := (qqq - lll) / mmm
-						sss := qqq - ppp
-						ttt := (rrr - vec2(0.5, 0.5)) * -2.0
-						ttt = ttt * (vlen(sss) / vlen(sss*ttt))
-						ttt = ttt * (vec2(1.0, 1.0) + rrr*0.5)
-						eee.x = aaM(eee.x, qqq.x, ttt.x)
-						eee.y = aaM(eee.y, qqq.y, ttt.y)
-						if abs(eee.x) > ggg.x {
-							eee.x = aaM(eee.x, ggg.x, -1.5)
-						}
-						if abs(eee.y) > ggg.y {
-							eee.y = aaM(eee.y, ggg.y, -1.5)
-						}
-						eee = eee * 0.95
-						eee.x = eee.x / aaa
-						eee = eee * sg
-						eee = eee + vec2(0.5, 0.5)
-						iii := sampled(eee*isz, isz)
-						iii = iii * (1.0 + pow(rrr.x*rrr.y, 2.0))
-						iii = iii * iii
-						aaaa := clamp(nnn*lerp(size.x*PIC_SCALE_X, size.y*PIC_SCALE_Y, 0.5), 0.0, 1.0)
-						iii = iii * (REFLECTION * REFLECTION)
-						zz = blend3(zz, iii, aaaa)
-					}
-				}
-			}
+			fr := foldV2(v2e, v2ff, v2gg, v2aaa, v2sg, isz, E_OFFSET*0.01, size)
+			zz = blend3(zz, vec3(fr.x, fr.y, fr.z), fr.w)
 			return vec4(pow(clamp(zz, vec3(0.0), vec3(1.0)), vec3(1.0/GAMMA)), 1.0)
 		}
 		rn := -1.0
@@ -993,6 +1011,13 @@ func LayerEffect(pos vec2) vec4 {
 		mcw = vec3(moff, moff, 1.0)
 	}
 	mfin := pp * mcw
+
+	// v2's crease sits at the picture's own rounded corner, inside the frame: the
+	// corner is cut away there and the folded reflection fills what the cut took.
+	if V2 > 0.5 {
+		fr := foldV2(v2e, v2ff, v2gg, v2aaa, v2sg, isz, E_OFFSET*0.01, size)
+		mfin = blend3(mfin, vec3(fr.x, fr.y, fr.z), fr.w)
+	}
 
 	// The chain ends in display space, as PP-reflex's does.
 	return vec4(pow(clamp(mfin, vec3(0.0), vec3(1.0)), vec3(1.0/GAMMA)), 1.0)

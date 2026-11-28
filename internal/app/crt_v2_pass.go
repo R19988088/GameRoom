@@ -307,8 +307,16 @@ func LayerEffect(pos vec2) vec4 {
 		my := (0.5 - fff.y)
 		gx := clamp((eee.x - fff.x) / max(mx, 1e-4), 0.0, 1.0)
 		gy := clamp((eee.y - fff.y) / max(my, 1e-4), 0.0, 1.0)
-		fade := 1.0 - clamp(max(gx, gy), 0.0, 1.0)
-		fade = fade * fade
+		g := clamp(max(gx, gy), 0.0, 1.0)
+		// Read off the reference frame itself: across the bezel the light barely
+		// changes — about a sixth of it gone by the far edge — and then it stops at
+		// the window's edge instead of fading into it. That is a shallow dip and a
+		// cut, not a ramp.
+		fade := 1.0 - 0.34*g
+		// The far lip of the bezel catches a little of the room before the frame's
+		// edge, which is the one rise the reference has at its outer boundary.
+		fade = fade + 0.10*clamp((g-0.86)/0.08, 0.0, 1.0)
+		fade = fade * clamp((1.0-g)/0.06, 0.0, 1.0)
 		zz = mix(zz, iii*jjj, vec3(fade))
 	}
 
@@ -386,4 +394,5 @@ func LayerEffect(pos vec2) vec4 {
 	return vec4(pow(zz, vec3(1.0/2.2)), 1.0)
 }
 `
+
 

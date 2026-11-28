@@ -39,6 +39,13 @@ var VPY float
 var VPZ float
 var VPW float
 
+// PIC_W, PIC_H are the picture's box in the window, as fractions of it, centred:
+// what the glass surrounds. PP-reflex reads its picture as the whole output
+// because RetroArch hands it a viewport, so the box is this app's own, and the
+// glass beyond it starts from black, as that pass' letterboxed Source does.
+var PIC_W float
+var PIC_H float
+
 // bw4 is PP's b(x): the four weights of its vertical reconstruction filter.
 func bw4(x float) vec4 {
 	x2 := x * x
@@ -66,6 +73,13 @@ func sampled(np vec2, isz vec2) vec3 {
 	top := c00*(1.0-fx) + c10*fx
 	bot := c01*(1.0-fx) + c11*fx
 	return top*(1.0-fy) + bot*fy
+}
+
+// sampledPic reads the picture at a window uv, which the reflections work in.
+func sampledPic(uv vec2, isz vec2) vec3 {
+	oW := (1.0 - PIC_W) * 0.5
+	oH := (1.0 - PIC_H) * 0.5
+	return sampled((uv - vec2(oW, oH)) / vec2(PIC_W, PIC_H) * isz, isz)
 }
 
 // beamPP is PP's c(): the picture read between the core's lines, mixed as that
@@ -185,7 +199,15 @@ func bbA(A vec2, B vec2, O vec2, R float) vec2 {
 func LayerEffect(pos vec2) vec4 {
 	isz := image0Size()
 	sz := rectSize()
-	mm := pos/sz - vec2(0.5, 0.5)
+	fuv := pos / sz
+	oW := (1.0 - PIC_W) * 0.5
+	oH := (1.0 - PIC_H) * 0.5
+	puv := (fuv - vec2(oW, oH)) / vec2(PIC_W, PIC_H)
+	inPic := puv.x >= 0.0 && puv.x <= 1.0 && puv.y >= 0.0 && puv.y <= 1.0
+	// mm is the picture's own centred coordinate, clamped: what the beam and the
+	// warp read. nn keeps the picture's frame unclamped, so the diffusion glow
+	// still lands on the picture's rim.
+	mm := clamp(puv, vec2(0.0, 0.0), vec2(1.0, 1.0)) - vec2(0.5, 0.5)
 	nn := mm
 
 	if INT_SCALE <= 0.25 {
@@ -204,7 +226,7 @@ func LayerEffect(pos vec2) vec4 {
 
 	// Source, the diffusion pass' output, read at 0.957 and squared back into the
 	// lines exactly as that pass adds it.
-	qq := sampled((nn*0.957 + vec2(0.5, 0.5))*isz, isz)
+	qq := sampled(clamp(nn*0.957 + vec2(0.5, 0.5), vec2(0.0, 0.0), vec2(1.0, 1.0))*isz, isz)
 	qq = qq * qq
 	rr := DIFFUSION * DIFFUSION * LINE_THICKNESS
 	pp = pp + qq*rr
@@ -228,10 +250,18 @@ func LayerEffect(pos vec2) vec4 {
 	zz := clamp(yy - vv + vec3(0.5, 0.5, 0.5), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
 	zz = zz * pp / (pp*MASK_INTENSITY + vec3(1.0-MASK_INTENSITY, 1.0-MASK_INTENSITY, 1.0-MASK_INTENSITY))
 
-	// The frame the reflection is read in: one unit is the picture's height.
+	// The glass beyond the picture starts black, as the letterboxed Source it
+	// reflects does; the mask belongs to the picture, not the rim.
+	if !inPic {
+		zz = vec3(0.0, 0.0, 0.0)
+	}
+
+	// The frame the reflection is read in: one unit is the window's height, so a
+	// picture half-height of PIC_H*0.5 is where its rim sits.
 	aaa := (sz.x / sz.y)
-	bbb := aaa * 0.5
-	ccc := nn
+	bbb := aaa * 0.5 * PIC_W
+	wc := fuv - vec2(0.5, 0.5)
+	ccc := wc
 	ddd := vec2(1.0, 1.0)
 	if ccc.x < 0.0 {
 		ddd.x = -1.0
@@ -247,7 +277,7 @@ func LayerEffect(pos vec2) vec4 {
 		ccc.y = -ccc.y
 	}
 	eee := ccc
-	fff := vec2(bbb, 0.5)
+	fff := vec2(bbb, 0.5*PIC_H)
 	fff.y = fff.y * (1.0 + CPOY*0.01)
 	ggg := fff + vec2(E_OFFSET*0.01, E_OFFSET*0.01)
 
@@ -265,7 +295,7 @@ func LayerEffect(pos vec2) vec4 {
 		ccc = ccc * 0.95
 		ccc = ccc * ddd
 		ccc = ccc + vec2(0.5, 0.5)
-		iii := sampled(ccc*isz, isz)
+		iii := sampledPic(ccc, isz)
 		iii = iii * iii
 		jjj := REFLECTION * REFLECTION
 		zz = mix(zz, iii*jjj, vec3(clamp(max(hhh.x, hhh.y), 0.0, 1.0)))
@@ -299,7 +329,7 @@ func LayerEffect(pos vec2) vec4 {
 				eee.x = eee.x / aaa
 				eee = eee * ddd
 				eee = eee + vec2(0.5, 0.5)
-				iii2 := sampled(eee*isz, isz)
+				iii2 := sampledPic(eee, isz)
 				iii2 = iii2 * (1.0 + pow(rrr.x*rrr.y, 2.0))
 				iii2 = iii2 * iii2
 

@@ -282,6 +282,33 @@ func (a *App) crtEffect(w, h float32) (shader.Effect, bool) {
 			u["VPZ"] = u["VPW"]
 		}
 		u["GAME_ASPECT"] = float64(a.pictureRatio())
+		// The picture's box in the window, centred, as fractions: PIC_SIZE trims it
+		// and PAD_Y holds it off the glass's top and bottom, the same recipe the
+		// single pass below uses, so both presets put the picture in the same place.
+		ar := float64(a.pictureRatio())
+		if !(ar > 0.4 && ar < 5.0) {
+			ar = float64(iszW) / float64(iszH)
+		}
+		padY := 1.0
+		if p := float64(a.value("PAD_Y")); p > 0.0 {
+			padY = 1.0 - p*0.02
+			if padY < 0.6 {
+				padY = 0.6
+			}
+		}
+		wRatio := float64(w) / float64(h)
+		rw, rh := 1.0, 1.0
+		if wRatio > ar {
+			rw, rh = ar/wRatio, 1.0
+		} else {
+			rw, rh = 1.0, wRatio/ar
+		}
+		rho := float64(a.value("PIC_SIZE"))
+		if rho == 0 {
+			rho = 1
+		}
+		u["PIC_W"] = rw * rho * padY
+		u["PIC_H"] = rh * rho * padY
 		_ = iszW
 		return a.fxV2Shader.Effect(shader.Options{
 			Uniforms:        u,

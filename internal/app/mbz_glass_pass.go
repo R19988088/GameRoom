@@ -1,31 +1,33 @@
 package app
 
-// The rest of Mega Bezel's glass chain: pass 36/37 (Royale's 9×9 gaussian blur at
-// 128×128 and 12×12) and pass 38, reflection.inc's glass branch.
-//
-// 36/37: tex2Dblur9x9 with blur9_std_dev = 1.2259765625. The source folds the
-// 9×9 gaussian into 5×5 bilinear samples whose weights are the gaussian ratios,
-// so summing the 81 texels with exp(-(x²+y²)/2σ²) is the same sum.
-//
-// 38: the preset's own numbers. CORNER_FADE = 0 zeroes the corner reflection and
-// VIGNETTE_AMOUNT = 0 the glass vignette shadow; NOISE_AMOUNT = 100 leaves only
-// the stochastic taps; GLASS_BORDER_ON = 1 is the glass branch of the composite.
-// Reflection is masked to the band between the tube and the bezel.
+// Passes 36-38: the low resolution copies of the mirrored picture and the glass
+// composite. The transcriptions follow MBZ's blurs/shaders/royale/blur9x9.slang
+// (with include/blur-functions.h) and base/reflection.inc, with the preset's
+// parameters folded in as the constants named in each comment.
 
+// Passes 36 and 37, blur9x9.slang:
+//
+//	tex2Dblur9x9(Source, uv, SourceSize.xy, OutputSize.zw, blur9_std_dev)
+//
+// blur-functions.h expands that to a 25 sample bilinear scheme whose weights
+// come from a 9x9 Gaussian; sampled directly it is exactly this 81 texel sum.
+// The shader passes no sigma, so blur9_std_dev is the default, 1.7533203125.
+// blur_dxdy = (SourceSize.xy * OutputSize.zw) * OutputSize.zw = 1/OutputSize.
 const mbzBlur9Src = `package main
 
+var SIGMA float
 var DX float
 var DY float
-var SIG float
 
 func LayerEffect(pos vec2) vec4 {
-	uv := pos / rectSize()
+	size := rectSize()
+	uv := pos / size
+	var denom_inv float = -0.5 / (SIGMA * SIGMA)
 	var sum vec3 = vec3(0.0, 0.0, 0.0)
 	var wsum float = 0.0
-	var denom float = 0.5 / (SIG * SIG)
 	for y := -4.0; y <= 4.0; y += 1.0 {
 		for x := -4.0; x <= 4.0; x += 1.0 {
-			var w float = exp(-(x*x + y*y) * denom)
+			var w float = exp(denom_inv*(x*x+y*y))
 			wsum = wsum + w
 			sum = sum + w*image0Sample((uv+vec2(x*DX, y*DY))*image0Size()).rgb
 		}
@@ -34,7 +36,12 @@ func LayerEffect(pos vec2) vec4 {
 }
 `
 
-const mbzGlassSrc = `package main
+// Pass 38, reflection.inc. The composite keeps Mega Bezel's own masks and
+// constants; the two places this port knowingly differs are noted in the
+// progress document: there is no bezel artwork (so no background layer and no
+// frame inner edge, both of which only exist outside the visible area), and the
+// corner rotation offset assumes the preset's curvature mode 0.
+const mbzGlassSrc = mbzGlassCommon + `
 
 var SSX float
 var SSY float
@@ -45,171 +52,198 @@ var TUBEY float
 var OUTA float
 var AVGLUM float
 
-func qb(x float, ax float, ay float) float {
-	if ax == 0.5 {
-		ax = ax + 0.00001
+// HSM_GetStoichaicBlurredSample with HSM_REFLECT_NOISE_SAMPLES = 4 (> 2.5),
+// which is twelve taps each weighted 1/12. HSM_rand is a chained inout float
+// recurrence, so the twelve offsets are one deterministic sequence.
+// p = blur_ratio * max_blur_size / SourceSize.y, and pass 38's source is pass
+// 37, so SourceSize.y is 12 whatever size the window is.
+func pow3c(c vec3, e float) vec3 {
+	return vec3(pow(c.x, e), pow(c.y, e), pow(c.z, e))
+}
+
+func scatterOffsets(coord vec2, maxBlur float) vec3 {
+	var r float = sin(dot(coord, vec2(1233.224, 1743.335)))
+	var sum vec3 = vec3(0.0, 0.0, 0.0)
+	var p float = 0.03 * maxBlur / 12.0
+	for i := 0.0; i < 12.0; i += 1.0 {
+		r = fract(3712.65*r + 0.61432)
+		var rx float = (r - 0.5) * 2.0
+		r = fract(3712.65*r + 0.61432)
+		var ry float = (r - 0.5) * 2.0
+		var c vec2 = abs(coord + vec2(rx, ry)*p)
+		sum = sum + image0Sample(c*image0Size()).rgb / 12.0
 	}
-	om2a := 1.0 - 2.0*ax
-	t := (sqrt(ax*ax + om2a*x) - ax) / om2a
-	return (1.0-2.0*ay)*(t*t) + 2.0*ay*t
+	return sum
 }
 
-func crtPi(c vec2, curv vec2) vec2 {
-	k := curv * 5.0
-	bar := vec2(1.0, 1.0) - 0.23*k
-	c2 := c - vec2(0.5, 0.5)
-	rsq := c2.x*c2.x + c2.y*c2.y
-	c2 = c2 + c2*(k*rsq)
-	c2 = c2 * bar
-	return c2 + vec2(0.5, 0.5)
-}
-
-func curve2d(c vec2, aspect float) vec2 {
-	var curv vec2 = vec2(0.03, 0.04)
-	if aspect < 1.0 {
-		curv = vec2(0.04, 0.03)
+func scatterDiffused(coord vec2, maxBlur float) vec3 {
+	var r float = sin(dot(coord, vec2(1233.224, 1743.335)))
+	var sum vec3 = vec3(0.0, 0.0, 0.0)
+	var p float = 0.03 * maxBlur / 12.0
+	for i := 0.0; i < 12.0; i += 1.0 {
+		r = fract(3712.65*r + 0.61432)
+		var rx float = (r - 0.5) * 2.0
+		r = fract(3712.65*r + 0.61432)
+		var ry float = (r - 0.5) * 2.0
+		var c vec2 = abs(coord + vec2(rx, ry)*p)
+		sum = sum + image1Sample(c*image1Size()).rgb / 12.0
 	}
-	cc := crtPi(c, curv) - vec2(0.5, 0.5)
-	re := crtPi(vec2(1.0, 0.5), curv) - vec2(0.5, 0.5)
-	be := crtPi(vec2(0.5, 1.0), curv) - vec2(0.5, 0.5)
-	return vec2(cc.x*0.5/re.x, cc.y*0.5/be.y) + vec2(0.5, 0.5)
-}
-
-func cornerMask(c vec2, aspect float, radius float, sharp float) float {
-	nc := min(c, vec2(1.0, 1.0)-c) * vec2(aspect, 1.0)
-	cd := max(radius/1000.0, (1.0-sharp)*0.01)
-	nc = vec2(cd, cd) - min(nc, vec2(cd, cd))
-	d := sqrt(dot(nc, nc))
-	return clamp((cd-d)*(sharp*500.0+100.0), 0.0, 1.0)
-}
-
-func len2(v vec2) float { return sqrt(dot(v, v)) }
-
-func norm2(v vec2) vec2 {
-	l := sqrt(dot(v, v))
-	if l < 0.0000001 {
-		return v
-	}
-	return v / l
-}
-
-// HHLP_GetDistanceToLine(x1, y1, a, b, c)
-func distLine(x1 float, y1 float, a float, b float, c float) float {
-	return abs(a*x1+b*y1+c) / sqrt(a*a+b*b)
+	return sum
 }
 
 func LayerEffect(pos vec2) vec4 {
 	size := rectSize()
 	uv := pos / size
-	v := vec2(uv.x, 1.0-uv.y)
-	sc := vec2((v.x-SPX)/SSX, (v.y-SPY)/SSY)
-	aspect := SSX*OUTA/SSY
 
-	cs := curve2d(sc, aspect)
+	// UNFLIPPED_VIEWPORT_COORD = vTexCoord * 1.0001 in Mega Bezel's vertex
+	// shader; every texture lookup below uses it.
+	var coord vec2 = uv * 1.0001
+	v := vec2(uv.x, 1.0-uv.y)
+	aspect := SSX*OUTA/SSY
+	sc := vec2((v.x-SPX)/SSX, (v.y-SPY)/SSY)
+
+	// HSM_GetTubeCurvedCoord(TUBE_DIFFUSE_COORD, 1, TUBE_DIFFUSE_SCALE,
+	// TUBE_SCALE, TUBE_DIFFUSE_ASPECT, 1): curve the diffuse coordinate, then
+	// pull it back in by the tube's black edge.
+	cs := curvedCoord(sc, 1.0, aspect)
 	var edge vec2 = vec2(TUBEX/SSX, TUBEY/SSY)
 	var tcur vec2 = (cs - vec2(0.5, 0.5))/edge + vec2(0.5, 0.5)
 	var tctr vec2 = tcur - vec2(0.5, 0.5)
 
+	// outermap: 0.5 of the tube to 2.3x its size, minus the screen's own box.
+	var ov2 vec2 = (tctr - clamp(tctr, vec2(-0.49, -0.49), vec2(0.49, 0.49)))*vec2(1.0/aspect, 1.0)
+	var outsideRatio float = clamp(len2(ov2)/0.805, 0.0, 1.0)
+
+	// Masks. BZL_INNER_CORNER_RADIUS_SCALE 100/100, GLOBAL_CORNER_RADIUS 10,
+	// BZL_INNER_EDGE_THICKNESS 350 x 0.00007, BZL_INNER_EDGE_SHARPNESS 30/100.
 	var radius float = 10.0
-	var edgeCoord vec2 = tctr*(vec2(1.0, 1.0)-vec2(0.0245/aspect, 0.0245)) + vec2(0.5, 0.5)
+	var edgeCoord vec2 = tctr*(vec2(1.0, 1.0) - vec2(0.0245/aspect, 0.0245)) + vec2(0.5, 0.5)
 	var edgeMask float = cornerMask(edgeCoord, aspect, radius, 0.30)
-	var outsideTube float = 1.0 - cornerMask(tctr*1.002+vec2(0.5, 0.5), aspect, radius, 0.99)
-	var outsideWider float = 1.0 - cornerMask(tctr*0.996+vec2(0.5, 0.5), aspect, radius, 0.9)
+	var outsideTube float = 1.0 - cornerMask(tctr*1.002 + vec2(0.5, 0.5), aspect, radius, 0.99)
+	var outsideWider float = 1.0 - cornerMask(tctr*0.996 + vec2(0.5, 0.5), aspect, radius, 0.90)
 	var tubeMask float = 1.0 - outsideTube
 
-	var ov vec2 = (tctr - clamp(tctr, vec2(-0.49, -0.49), vec2(0.49, 0.49))) * vec2(1.0/aspect, 1.0)
-	var outsideRatio float = clamp(len2(ov)/0.805, 0, 1)
-
-	// The corner crease, verbatim: the direction from the bezel's inner corner
-	// to its outer one, then the masks that split sides from top and bottom.
-	var shiftOff vec2 = vec2(0.0, 0.0) * TUBEY / 2.3
-	if tcur.y < 0.5 {
-		shiftOff = shiftOff * -1.0
+	// Corner crease: the direction from the inner corner to the bezel's outer
+	// corner, which splits each corner into sides and top/bottom. The bezel's
+	// outer position is 0, so its shift term drops out.
+	var crease vec2 = vec2(0.5, -0.5)/vec2(1.08732, 1.10780) - vec2(0.5, -0.5)
+	crease = crease*vec2(aspect, 1.0)
+	var aspOffset float = 1.5
+	if aspect > 1.0 {
+		aspOffset = 0.9
 	}
-	var crease vec2 = (vec2(0.5, -0.5)+shiftOff)/vec2(3001.0, 3001.0) - vec2(0.5, -0.5)
-	crease = crease * vec2(aspect, 1.0)
-	var creaseLen float = len2(crease*0.9)
-	var creaseAng float = atan(crease.y/crease.x)
-	var creaseDir vec2 = vec2(cos(creaseAng), sin(creaseAng))
-	var cornerPt vec2 = abs(tctr) - vec2(0.5, 0.5)
-	var fadeToCorner float = qb(clamp(len2(ov)/(creaseLen*2.0), 0, 1), 0.5, 1.0)
+	var creaseLen float = len2(crease*aspOffset)
+	// The preset leaves the corner rotation offsets at 0, and its +2/+3 degree
+	// correction only exists for the 3D curvature modes; this app curves its
+	// tube in 2D, which is Mega Bezel's mode 1 and needs no correction.
+	var angle float = atan(crease.y/crease.x)/6.2830*360.0
+	var rads float = angle/360.0*6.2830
+	crease = vec2(cos(rads), sin(rads))
 
-	var widthInner float = 5.0*(SSX+SSY)*radius/10.0/250.0*1.2
-	var widthOuter float = 1.6*(SSX+SSY)*radius*0.54/10.0/250.0*1.6
-	var creaseWidth float = widthInner + fadeToCorner*(widthOuter-widthInner)
+	var ocw vec2 = abs(tctr) - vec2(0.5, 0.5)
+	// The corner fade mask itself is dropped: CORNER_FADE is 0 in this preset, so
+	// the only branch that reads it multiplies it away.
 
-	var perp vec2 = norm2(vec2(creaseDir.y, creaseDir.x))
-	var ptShift vec2 = cornerPt - perp*creaseWidth/2.0
-	var dirShift vec2 = creaseDir - perp*creaseWidth/2.0
-	var distShift float = distLine(ptShift.x, ptShift.y, 1.0, dirShift.y/dirShift.x, 0.0)
+	// fade_out_to_corner for the corner fade widths; 5.0 inner and 1.6 outer
+	// spread, 1.0 falloff.
+	var fadeToCorner float = qb(clamp(len2(ov2)/(creaseLen*2.0), 0.0, 1.0), 0.5, 1.0)
+	var wInner float = 5.0*(SSX+SSY)*radius/10.0/250.0*1.2
+	var wOuter float = 1.6*(SSX+SSY)*10.0*0.54/10.0/250.0*1.6
+	var wCrease float = wInner + fadeToCorner*(wOuter-wInner)
+
+	var perp vec2 = norm2(vec2(crease.y, crease.x))
+	var shifted vec2 = ocw - perp*(wCrease*0.5)
+	var dirShifted vec2 = crease - perp*(wCrease*0.5)
+	var distShifted float = distLine(shifted.x, shifted.y, 1.0, dirShifted.y/dirShifted.x, 0.0)
 
 	var topHalf float = smoothstep(0.55, 0.5, tcur.y)
-	var tbMask float = 1.0
-	if dot(norm2(ptShift), norm2(dirShift)) > 0.0 {
-		tbMask = 1.0 - smoothstep(0.0, creaseWidth/2.0, distShift)
+	var tbvs float = 1.0
+	if dot(norm2(shifted), norm2(dirShifted)) > 0.0 {
+		tbvs = 1.0 - smoothstep(0.0, wCrease*0.5, distShifted)
 	}
-	var sidesMask float = 1.0 - tbMask
-	var topMask float = topHalf * tbMask
-	var bottomMask float = (1.0-topHalf) * tbMask
+	var sidesMask float = 1.0 - tbvs
+	var topMask float = topHalf*tbvs
+	var bottomMask float = (1.0-topHalf)*tbvs
 
-	// Reflection fades: radial from the screen's edges, then lateral along them.
-	var radialSides float = 1.0 - qb(clamp(outsideRatio/1.4286, 0, 1), 0.0, 1.0)
-	var radialTB float = 1.0 - qb(clamp(outsideRatio/0.8571, 0, 1), 0.0, 1.0)
-	var radialMask float = clamp((1.0-sidesMask)*radialTB + sidesMask*radialSides, 0, 1)
-	var radialInner float = clamp(0.3 + 0.7*qb(smoothstep(0.01, 0.3, outsideRatio/1.4286), 0.1, 0.3), 0, 1)
-	var fadeDist float = smoothstep(0.0, 0.075, outsideRatio)
-	var latDist float = 0.5*0.2 + fadeDist*0.5*0.2
-	var edgePos float = -0.5/aspect
-	var latTB float = smoothstep(0.5+latDist*0.5, 0.5-latDist*0.5, abs(tctr.x)+edgePos)
-	var latSides float = smoothstep(0.5+latDist*0.5, 0.5-latDist*0.5, abs(tctr.y)+edgePos)
-	var lateralMask float = (1.0-sidesMask)*latTB + sidesMask*latSides
-	var combined float = radialMask * lateralMask
-	var finalFade float = clamp(0.2*combined, 0, 1) + 1.0 - 0.2
+	// Generated bezel highlight, glass border values: 0.9 edge, 0.6 top,
+	// 1.0 bottom, 0.7 sides, 0.55 width.
+	var topHi float = 0.6*topMask*qb(smoothstep(0.55, 0.0, abs(tctr.x)), 0.8, 1.0)
+	var botHi float = bottomMask*qb(smoothstep(0.55, 0.0, abs(tctr.x)), 0.8, 1.0)
+	var sidesHi float = 0.7*sidesMask*qb(smoothstep(0.55, 0.0, abs(tctr.y)), 0.8, 1.0)
+	var edgeHi float = 0.9*edgeMask*(topHi+botHi+sidesHi)
 
-	// The reflected picture: 12 stochastic taps of the blurred and diffused passes.
-	var maxBlur float = qb(outsideRatio, 0.0, 0.3) * 3.0
-	var pdist float = 0.03*maxBlur/12.0
-	var accB vec3 = vec3(0.0, 0.0, 0.0)
-	var accD vec3 = vec3(0.0, 0.0, 0.0)
-	var rr float = sin(dot(uv, vec2(1233.224, 1743.335)))
-	for i := 0.0; i < 12.0; i += 1.0 {
-		rr = fract(3712.65*rr + 0.61432)
-		var rx float = (rr-0.5)*2.0
-		rr = fract(3712.65*rr + 0.61432)
-		var ry float = (rr-0.5)*2.0
-		var tap vec2 = abs(uv + vec2(rx, ry)*pdist)
-		accB = accB + image0Sample(tap*image0Size()).rgb/12.0
-		accD = accD + image1Sample(tap*image1Size()).rgb/12.0
-	}
+	// Fades. RADIAL_FADE_WIDTH 500/350, HEIGHT 300/350, quadratics with a
+	// 0/1 control point, LATERAL_OUTER_FADE_POSITION -0.5, DISTANCE 0.2,
+	// FADE_AMOUNT 0.2.
+	var radialSides float = 1.0 - qb(clamp(outsideRatio/1.42857, 0.0, 1.0), 0.0, 1.0)
+	var radialTB float = 1.0 - qb(clamp(outsideRatio/0.85714, 0.0, 1.0), 0.0, 1.0)
+	var radialMask float = clamp((1.0-sidesMask)*radialTB+sidesMask*radialSides, 0.0, 1.0)
+	var radialInner float = clamp(0.3+0.7*qb(smoothstep(0.01, 0.3, outsideRatio/1.42857), 0.1, 0.3), 0.0, 1.0)
 
-	var gs vec4 = image2Sample(uv*image2Size())
-	var glow vec3 = vec3(pow(gs.x, 1.5), pow(gs.y, 1.5), pow(gs.z, 1.5))
-	var latOuterGlow float = (lateralMask - 1.0)*0.8 + 1.0
+	var distanceRatio float = smoothstep(0.0, 0.075, outsideRatio)
+	// GetFade(current, 0.5, 0.5*lateral_outer_fade_distance): the half width
+	// is a quarter of the distance, as GetFade's own /2 takes it.
+	var latDist float = 0.5*0.2 + distanceRatio*0.5*0.2
+	var latHalf float = 0.5 * latDist * 0.5
+	var latSides float = smoothstep(0.5+latHalf, 0.5-latHalf, abs(tctr.x)+(-0.5)/aspect)
+	var latTB float = smoothstep(0.5+latHalf, 0.5-latHalf, abs(tctr.y)+(-0.5)/aspect)
+	var latMask float = (1.0-sidesMask)*latSides + sidesMask*latTB
 
-	var bezelRefl vec3 = (1.5*accB + 0.5*accD) * finalFade
-	bezelRefl = bezelRefl + 0.30*1.5*glow*radialInner*latOuterGlow
-	var edgeRefl vec3 = 1.25*0.6*(accB + 0.5*accD)
+	var combined float = radialMask*latMask
+	var finalFade float = clamp(0.2*combined, 0.0, 1.0) + 1.0 - 0.2
+	var latGlow float = (latMask-1.0)*0.8 + 1.0
 
-	var refl vec3 = bezelRefl
-	var areaMask float = outsideTube * outsideWider
-	refl = 0.35*vec3(pow(refl.x, 0.9), pow(refl.y, 0.9), pow(refl.z, 0.9))
-	refl = clamp(refl, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)) * clamp(areaMask, 0, 1)
-	var border vec3 = 0.35*vec3(pow(edgeRefl.x, 0.9), pow(edgeRefl.y, 0.9), pow(edgeRefl.z, 0.9))
-	refl = mix(refl, border, edgeMask*outsideTube)
+	// Reflection sources. blurred = pass 35, diffused = pass 36, glow = pass 37.
+	var blurred vec3 = image0Sample(coord*image0Size()).rgb
+	var diffused vec3 = image1Sample(coord*image1Size()).rgb
+	var glowSample vec3 = image2Sample(coord*image2Size()).rgb
+	var glowCol vec3 = pow3c(glowSample, 1.5)
 
-	// The edge's own glow: static, so a dark screen still shows the glass.
-	var hiW float = 0.55
-	var topHi float = 0.6*topMask*qb(smoothstep(hiW, 0.0, abs(tctr.x)), 0.8, 1.0)
-	var botHi float = bottomMask*qb(smoothstep(hiW, 0.0, abs(tctr.x)), 0.8, 1.0)
-	var sideHi float = 0.7*sidesMask*qb(smoothstep(hiW, 0.0, abs(tctr.y)), 0.8, 1.0)
-	var edgeHi float = 0.9*edgeMask*(topHi+botHi+sideHi)
-	var avgMult float = smoothstep(0.01, 0.5, pow(AVGLUM, 1.3))
-	var edgeGlow vec3 = 0.4*edgeHi*outsideTube*(vec3(0.005, 0.005, 0.005) + (avgMult+0.5)*(2.0*glow+vec3(0.01, 0.01, 0.01)))
-	edgeGlow = edgeGlow + 0.4*0.5*edgeHi*outsideTube*accD
+	var maxBlur float = qb(outsideRatio, 0.0, 0.3)*3.0
+	// NOISE_AMOUNT 1.0: the blended colours are the scattered ones.
+	var blurredBlend vec3 = scatterOffsets(coord, maxBlur)
+	var diffusedBlend vec3 = scatterDiffused(coord, maxBlur)
+
+	// avg_lum_mult = smoothstep(0.01, 0.5, AVERAGE_LUMA^1.3)
+	var avgLumMult float = smoothstep(0.01, 0.5, pow(AVGLUM, 1.3))
+
+	// 1.5 direct + 0.5 diffused, faded; then 0.3 * 1.5 of the fullscreen glow.
+	// CORNER_FADE is 0 so the corner term drops out.
+	var bezelRefl vec3 = (1.5*blurredBlend + 0.5*diffusedBlend)*finalFade
+	bezelRefl = bezelRefl + 0.3*1.5*glowCol*radialInner*latGlow
+
+	// The glass border's own reflection: 1.25 * 0.6 of the sharp samples.
+	var edgeRefl vec3 = 1.25*0.6*(blurred + 0.5*diffused)
+
+	// reflection_area_mask in the glass branch is outside_tube * outside_tube_wider.
+	// reflection_color = 0.35 * pow(reflection_color, 0.9), then clamped to the
+	// area it may show in.
+	var refl vec3 = 0.35 * pow3c(bezelRefl, 0.9)
+	refl = clamp(refl, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
+	var areaMask float = clamp(outsideTube*outsideWider, 0.0, 1.0)
+	refl = refl * areaMask
+
+	// The border edge replaces the reflection along the inner edge; both are
+	// scaled by GLOBAL_AMOUNT and gamma 0.9.
+	var border vec3 = 0.35 * pow3c(edgeRefl, 0.9)
+	var mixAmt float = clamp(edgeMask*outsideTube, 0.0, 1.0)
+	refl = vec3(mix(refl.x, border.x, mixAmt), mix(refl.y, border.y, mixAmt), mix(refl.z, border.z, mixAmt))
+
+	// Static plus picture-dependent glow on the inner edge, then a slice of the
+	// diffused reflection on top of it.
+	var edgeGlow vec3 = 0.4*edgeHi*outsideTube*(vec3(0.005, 0.005, 0.005) + (avgLumMult+0.5)*(glowCol*2.0+vec3(0.01, 0.01, 0.01)))
+	edgeGlow = edgeGlow + 0.4*0.5*edgeHi*outsideTube*diffused
 	refl = refl + clamp(edgeGlow, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
 
-	var crt vec3 = layerSample(pos).rgb
+	// The CRT itself, outside the tube's rounded box removed.
+	var crt vec3 = layerSample(pos*1.0001).rgb
 	crt = crt * (1.0 - outsideWider)
-	return vec4(crt*tubeMask + refl, 1.0)
+	crt = crt * tubeMask
+	crt = clamp(crt, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
+
+	// HSM_Delinearize(frag, 2.2): this is the chain's last pass.
+	var out vec3 = crt + refl
+	var disp vec3 = pow3c(max(out, vec3(0.0, 0.0, 0.0)), 0.45454545)
+	return vec4(disp, 1.0)
 }
 `

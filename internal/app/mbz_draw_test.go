@@ -36,8 +36,14 @@ func TestMBZScreenDraws(t *testing.T) {
 		crt:       crtParams{"PIC_SIZE": 0.5, "PAD_Y": 0, "INT_SCALE": 0, "INT_TOL": 0.05},
 	}
 	const w, h = 320, 180
+	fx, ok := a.crtEffect(w, h)
+	if !ok {
+		t.Fatal("the screen effect did not build")
+	}
 	tt := ui.NewTester(func(c *ui.Context) {
-		a.gamePicture(c, w, h)
+		ui.Box(c).Size(w, h).Children(func() {
+			ui.Image(c, bmp).Absolute().Left(0).Top(0).Width(w).Height(h).Fit(ui.FillBox)
+		}).Effect(fx)
 	}, w, h)
 	tt.Frame()
 
@@ -58,6 +64,10 @@ func TestMBZScreenDraws(t *testing.T) {
 	}
 	if lit < w*h/20 {
 		t.Fatalf("only %d of %d pixels lit: the tube is black", lit, w*h)
+	}
+	// The single pass masks the band: it is the tube alone.
+	if black < w*h/2 {
+		t.Fatalf("the band outside the tube is not masked: %d of %d black", black, w*h)
 	}
 
 	// A scanline pair inside the picture must differ: the beam is drawn.

@@ -19,11 +19,13 @@ package app
 
 const mbzScreenSrc = `package main
 
-var PIC_SIZE float
-var PAD_Y float
-var INT_TOL float
-var INT_SCALE float
-var GAME_ASPECT float
+var SSX float
+var SSY float
+var SPX float
+var SPY float
+var TUBEX float
+var TUBEY float
+var OUTA float
 var GAMMA_INPUT float
 // GLASS = 1 keeps the mirrored picture outside the tube: post-crt-prep's
 // no-reflect branch multiplies the tube's own mask in, and pass 38 needs the
@@ -166,72 +168,22 @@ func sampleLin(at vec2, isz vec2) vec3 {
 
 func LayerEffect(pos vec2) vec4 {
 	size := rectSize()
-	ps := pixelScale()
 	uv := pos / size
 
 	isz := image0Size()
-	ar := isz.x / isz.y
-	if GAME_ASPECT > 0.4 {
-		if GAME_ASPECT < 5.0 {
-			ar = GAME_ASPECT
-		}
-	}
-	padY := 1.0
-	if PAD_Y > 0.0 {
-		padY = 1.0 - PAD_Y*0.02
-		if padY < 0.6 {
-			padY = 0.6
-		}
-	}
-	ratio := size.x / size.y
-	rw := 1.0
-	rh := 1.0
-	if ratio > ar {
-		rw = ar / ratio
-		rh = 1.0
-	} else {
-		rw = 1.0
-		rh = ratio / ar
-	}
-	rw = rw * PIC_SIZE * padY
-	rh = rh * PIC_SIZE * padY
-	if INT_SCALE > 0.5 {
-		boxH := rh * size.y * ps
-		boxW := rw * size.x * ps
-		k := floor(boxH/isz.y*(1.0+INT_TOL))
-		if m := floor(size.y * ps / isz.y); k > m {
-			k = m
-		}
-		if m := floor(boxW / (isz.y * ar)); k > m {
-			k = m
-		}
-		if k > 8.0 {
-			k = 8.0
-		}
-		if k < 1.0 {
-			k = 1.0
-		}
-		rh = k * isz.y / (size.y * ps)
-		rw = k * isz.y * ar / (size.x * ps)
-	}
-	if rw < 0.03 {
-		rw = 0.03
-	}
-	if rh < 0.03 {
-		rh = 0.03
-	}
 
+	// The screen's rectangle comes in as uniforms: the same numbers the glass
+	// chain uses (mbzGeom), so every pass' masks line up with this one's.
+	ss := vec2(SSX, SSY)
+	sp := vec2(SPX, SPY)
 	// The screen, in viewport units with y running up as MBZ's vTexCoord does.
-	outAspect := size.x / size.y
-	ss := vec2(rw, rh)
-	sp := vec2((1.0-rw)*0.5, (1.0-rh)*0.5)
+	outAspect := OUTA
 	screenAspect := ss.x * outAspect / ss.y
 	v := vec2(uv.x, 1.0-uv.y)
 	sc := (v - sp) / ss
 
 	// TUBE_DIFFUSE (empty thickness 0) and TUBE (black edge -0.049).
-	tds := ss
-	tube := withEdge(tds, vec2(-0.049*1.2/100.0, -0.049), outAspect)
+	tube := vec2(TUBEX, TUBEY)
 	tubeAspect := tube.x * outAspect / tube.y
 
 	// HSM_GetCRTShaderCurvedCoord.
@@ -360,7 +312,7 @@ func LayerEffect(pos vec2) vec4 {
 	// HSM_GetTubeCurvedCoord with apply_black_edge_offset 1: the tube is the
 	// diffuse area pulled in by the black edge.
 	tc := curvedCoord(sc, 1.0, screenAspect)
-	edge := vec2(tube.x/tds.x, tube.y/tds.y)
+	edge := vec2(tube.x/ss.x, tube.y/ss.y)
 	tc = (tc - vec2(0.5, 0.5)) / edge + vec2(0.5, 0.5)
 	// tube_diffuse is the same coord before the black edge pulls it in.
 	tdm := cornerMask(curvedCoord(sc, 1.0, screenAspect), tubeAspect, 10.0, 0.99)

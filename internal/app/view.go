@@ -119,9 +119,19 @@ func (a *App) gamePicture(c *ui.Context, w, h float32) {
 	}
 	// The glass owns the whole window: the picture sits inside it at PIC_SIZE and
 	// the bezel reflects the picture out to the window's own edges, in the same
-	// page as the game. Without the shader nothing carries that reflection, so the
-	// picture falls back to the shape of the platform's tube, centred.
-	fx, ok := a.crtEffect()
+	// page as the game. The chain runs as pass 30/32 → 33 → 34 → 35 → 36 → 37
+	// → 38 over six canvases; if it cannot compile the single pass draws the
+	// tube alone, centred on the platform's picture shape.
+	if a.glassReady() {
+		var drew bool
+		ui.Box(c).Absolute().Left(0).Top(0).Width(w).Height(h).Draw(func(p *ui.Painter, r ui.Rect) {
+			drew = a.paintGlass(p, w, h)
+		})
+		if drew {
+			return
+		}
+	}
+	fx, ok := a.crtEffect(w, h)
 	px, py, pw, ph := float32(0), float32(0), w, h
 	if !ok {
 		ratio := a.pictureRatio()

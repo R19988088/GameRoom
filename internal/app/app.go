@@ -180,6 +180,12 @@ type App struct {
 	crt          crtParams
 	fxShader     *shader.Shader
 	mbzShader    *shader.Shader
+	// The glass chain's compiled passes and its canvases: 30/32, 33, 34, 35,
+	// 36, 37, then 38 over the window. mbzGlassFail takes the app back to the
+	// single screen pass if the chain cannot compile.
+	mbzGlassShaders *mbzGlassShaders
+	mbzGlass        *mbzGlassChain
+	mbzGlassFail    bool
 	dragKey      string
 	dragVal      float64
 	tunePtrs     map[string]*float64

@@ -178,7 +178,8 @@ func (a *App) value(key string) float32 {
 
 // crtEffect builds the shader's uniforms for this frame. The shader is compiled
 // once: parameters are uniforms, so moving one costs a value, not a recompile.
-func (a *App) crtEffect() (shader.Effect, bool) {
+// w×h is the box the effect is laid over, needed for the screen's rectangle.
+func (a *App) crtEffect(w, h float32) (shader.Effect, bool) {
 	if a.cfg.FilterLevel == "off" {
 		return shader.Effect{}, false
 	}
@@ -192,20 +193,20 @@ func (a *App) crtEffect() (shader.Effect, bool) {
 			}
 			a.mbzShader = sh
 		}
+		iszW, iszH := ui.ImageSize(a.gameBmp)
+		// The tube's rectangle is computed once, here, and handed to the shader:
+		// the glass passes take the same numbers (paintGlass), so their masks
+		// line up with this pass' tube. scale 1 is exact whenever INT_SCALE is
+		// off, which is this preset's setting.
+		g := mbzGeom(w, h, 1, iszW, iszH, a.pictureRatio(),
+			float32(a.value("PIC_SIZE")), float32(a.value("PAD_Y")),
+			float32(a.value("INT_SCALE")), float32(a.value("INT_TOL")))
 		u := map[string]any{
-			"PIC_SIZE":    float64(a.value("PIC_SIZE")),
-			"PAD_Y":       float64(a.value("PAD_Y")),
-			"INT_TOL":     float64(a.value("INT_TOL")),
-			"INT_SCALE":   float64(a.value("INT_SCALE")),
+			"SSX": g.ssx, "SSY": g.ssy, "SPX": g.spx, "SPY": g.spy,
+			"TUBEX": g.tubex, "TUBEY": g.tubey, "OUTA": g.outAspect,
 			"GAMMA_INPUT": 2.4,
+			"GLASS":       float64(0),
 		}
-		aspect := a.pictureRatio()
-		if aspect <= 0 && a.gameBmp != nil {
-			if bw, bh := ui.ImageSize(a.gameBmp); bw > 0 && bh > 0 {
-				aspect = bw / bh
-			}
-		}
-		u["GAME_ASPECT"] = float64(aspect)
 		return a.mbzShader.Effect(shader.Options{
 			Uniforms:        u,
 			Images:          [4]*ui.Bitmap{a.gameBmp},

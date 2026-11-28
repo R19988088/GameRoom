@@ -51,6 +51,10 @@ const mbzSeamGlow = 0.10
 const (
 	mbzCornerFade     = 0.10
 	mbzCornerFadeDist = 1.0
+	// HSM_REFLECT_DIRECT_AMOUNT (the default 150/100) is off: the mirror
+	// reflection is the one switched off, the diffused reflection stays.
+	mbzReflDirect   = 0.0
+	mbzReflDiffused = 0.5
 )
 
 func blankBitmap(w, h int) *ui.Bitmap {
@@ -208,7 +212,8 @@ func (a *App) paintGlass(p *ui.Painter, w, h float32) {
 	})
 
 	compU := map[string]any{"AVGLUM": ch.averageLuma(a.gameImg, a.gameFrames), "SEAM": float32(mbzSeamGlow),
-		"REFLCORNERFADE": float32(mbzCornerFade), "REFLCORNERFADEDIST": float32(mbzCornerFadeDist)}
+		"REFLCORNERFADE": float32(mbzCornerFade), "REFLCORNERFADEDIST": float32(mbzCornerFadeDist),
+		"REFLDIRECT": float32(mbzReflDirect), "REFLDIFFUSED": float32(mbzReflDiffused)}
 	for k, v := range geom {
 		compU[k] = v
 	}

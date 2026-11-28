@@ -53,6 +53,8 @@ var OUTA float
 var AVGLUM float
 var SEAM float
 var REFLCORNERFADE float
+var REFLDIRECT float
+var REFLDIFFUSED float
 var REFLCORNERFADEDIST float
 
 // HSM_GetStoichaicBlurredSample with HSM_REFLECT_NOISE_SAMPLES = 4 (> 2.5),
@@ -211,10 +213,6 @@ func LayerEffect(pos vec2) vec4 {
 	var topCornerMask float = cornerLine*topHalf
 	var botCornerMask float = cornerLine*(1.0-topHalf)
 	// The corner's darkening: outside the fold line the corner wedge turns away.
-	var cxr float = clamp(abs(tctr.x)*2.0, 0.0, 1.0)
-	var cyr float = clamp(abs(tctr.y)*2.0, 0.0, 1.0)
-	var cornerW float = smoothstep(0.45, 0.92, cxr)*smoothstep(0.45, 0.92, cyr)
-	var cornerWedge float = (1.0-cornerLine)*cornerW*outsideTube
 
 	var tbvs float = 1.0
 	if dot(norm2(shifted), norm2(dirShifted)) > 0.0 {
@@ -224,176 +222,73 @@ func LayerEffect(pos vec2) vec4 {
 	var topMask float = topHalf*tbvs
 	var bottomMask float = (1.0-topHalf)*tbvs
 
-	// Generated bezel highlight, glass border values: 0.9 edge, 0.6 top,
-	// 1.0 bottom, 0.7 sides, 0.55 width.
-	var topHi float = 0.6*topMask*qb(smoothstep(0.55, 0.0, abs(tctr.x)), 0.8, 1.0)
-	var botHi float = bottomMask*qb(smoothstep(0.55, 0.0, abs(tctr.x)), 0.8, 1.0)
-	var sidesHi float = 0.7*sidesMask*qb(smoothstep(0.55, 0.0, abs(tctr.y)), 0.8, 1.0)
-	var edgeHi float = 0.9*edgeMask*(topHi+botHi+sidesHi)
+	// ---- edge_highlight_mask (reflection.inc, glass border branch) ----
+	var hiW float = 0.55
+	var topHi float = 0.6*topMask*qb(smoothstep(hiW, 0.0, abs(tctr.x)), 0.8, 1.0)
+	var botHi float = bottomMask*qb(smoothstep(hiW, 0.0, abs(tctr.x)), 0.8, 1.0)
+	var sidesHi float = 0.7*sidesMask*qb(smoothstep(hiW, 0.0, abs(tctr.y)), 0.8, 1.0)
+	var edgeHighlightMask float = 0.9*edgeMask*(topHi+botHi+sidesHi)
 
-	// Fades. RADIAL_FADE_WIDTH 500/350, HEIGHT 300/350, quadratics with a
-	// 0/1 control point, LATERAL_OUTER_FADE_POSITION -0.5, DISTANCE 0.2,
-	// FADE_AMOUNT 0.2.
+	// reflection.inc's fades: RADIAL_FADE_WIDTH 500/100, HEIGHT 300/100 with
+	// radial_fade_speed 100 (control point 0), LATERAL_OUTER_FADE_POSITION -0.5,
+	// LATERAL_OUTER_FADE_DISTANCE 0.2, FADE_AMOUNT 0.2.
 	var radialSides float = 1.0 - qb(clamp(outsideRatio/1.42857, 0.0, 1.0), 0.0, 1.0)
 	var radialTB float = 1.0 - qb(clamp(outsideRatio/0.85714, 0.0, 1.0), 0.0, 1.0)
 	var radialMask float = clamp((1.0-sidesMask)*radialTB+sidesMask*radialSides, 0.0, 1.0)
 	var radialInner float = clamp(0.3+0.7*qb(smoothstep(0.01, 0.3, outsideRatio/1.42857), 0.1, 0.3), 0.0, 1.0)
-
 	var distanceRatio float = smoothstep(0.0, 0.075, outsideRatio)
-	// GetFade(current, 0.5, 0.5*lateral_outer_fade_distance): the half width
-	// is a quarter of the distance, as GetFade's own /2 takes it.
 	var latDist float = 0.5*0.2 + distanceRatio*0.5*0.2
-	var latHalf float = 0.5 * latDist * 0.5
+	var latHalf float = 0.5*latDist*0.5
 	var latSides float = smoothstep(0.5+latHalf, 0.5-latHalf, abs(tctr.x)+(-0.5)/aspect)
 	var latTB float = smoothstep(0.5+latHalf, 0.5-latHalf, abs(tctr.y)+(-0.5)/aspect)
 	var latMask float = (1.0-sidesMask)*latSides + sidesMask*latTB
-
 	var combined float = radialMask*latMask
 	var finalFade float = clamp(0.2*combined, 0.0, 1.0) + 1.0 - 0.2
 	var latGlow float = (latMask-1.0)*0.8 + 1.0
 
-	// Reflection sources. blurred = pass 35, diffused = pass 36, glow = pass 37.
+	// ---- reflection ----
 	var blurred vec3 = image0Sample(coord*image0Size()).rgb
 	var diffused vec3 = image1Sample(coord*image1Size()).rgb
 	var glowSample vec3 = image2Sample(coord*image2Size()).rgb
 	var glowCol vec3 = pow3c(glowSample, 1.5)
-
 	var maxBlur float = qb(outsideRatio, 0.0, 0.3)*3.0
-	// NOISE_AMOUNT 1.0: the blended colours are the scattered ones.
 	var blurredBlend vec3 = scatterOffsets(coord, maxBlur)
 	var diffusedBlend vec3 = scatterDiffused(coord, maxBlur)
-
-	// avg_lum_mult = smoothstep(0.01, 0.5, AVERAGE_LUMA^1.3)
 	var avgLumMult float = smoothstep(0.01, 0.5, pow(AVGLUM, 1.3))
 
-	// 1.5 direct + 0.5 diffused, faded; then 0.3 * 1.5 of the fullscreen glow.
-	// CORNER_FADE is 0 so the corner term drops out.
-	var bezelRefl vec3 = (1.5*blurredBlend + 0.5*diffusedBlend)*finalFade
+	// The corner fold is fed from the fullscreen glow pass: corner_mask is the
+	// crease line itself, and CORNER_FADE is applied twice, once inside the mask
+	// and once as the weight.
+	var fadeToCornerRefl float = smoothstep(0.5*REFLCORNERFADEDIST, -0.5*REFLCORNERFADEDIST, outsideRatio)
+	var cornerFadeMask float = (topCornerMask+botCornerMask)*REFLCORNERFADE*fadeToCornerRefl*2.0
+	var cornerRefl vec3 = glowSample
+
+	var bezelRefl vec3 = (REFLDIRECT*blurredBlend + REFLDIFFUSED*diffusedBlend)*finalFade
+	bezelRefl = bezelRefl + REFLCORNERFADE*100.0*cornerRefl*cornerFadeMask
 	bezelRefl = bezelRefl + 0.3*1.5*glowCol*radialInner*latGlow
 
-	// The glass border's own reflection: 1.25 * 0.6 of the sharp samples.
 	var edgeRefl vec3 = 1.25*0.6*(blurred + 0.5*diffused)
-
-	// reflection_area_mask in the glass branch is outside_tube * outside_tube_wider.
-	// reflection_color = 0.35 * pow(reflection_color, 0.9), then clamped to the
-	// area it may show in.
-	var refl vec3 = 0.35 * pow3c(bezelRefl, 0.9)
-	refl = clamp(refl, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
-	var areaMask float = clamp(outsideTube*outsideWider, 0.0, 1.0)
-	refl = refl * areaMask
-
-	// The border edge replaces the reflection along the inner edge; both are
-	// scaled by GLOBAL_AMOUNT and gamma 0.9.
-	var border vec3 = 0.35 * pow3c(edgeRefl, 0.9)
+	var refl vec3 = clamp(0.35*pow3c(bezelRefl, 0.9), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
+	refl = refl*(outsideTube*outsideWider)
+	var border vec3 = 0.35*pow3c(edgeRefl, 0.9)
 	var mixAmt float = clamp(edgeMask*outsideTube, 0.0, 1.0)
 	refl = vec3(mix(refl.x, border.x, mixAmt), mix(refl.y, border.y, mixAmt), mix(refl.z, border.z, mixAmt))
-
-	// Static plus picture-dependent glow on the inner edge, then a slice of the
-	// diffused reflection on top of it.
-	var edgeGlow vec3 = 0.4*edgeHi*outsideTube*(vec3(0.005, 0.005, 0.005) + (avgLumMult+0.5)*(glowCol*2.0+vec3(0.01, 0.01, 0.01)))
-	edgeGlow = edgeGlow + 0.4*0.5*edgeHi*outsideTube*diffused
+	var edgeGlow vec3 = 0.4*edgeHighlightMask*outsideTube*(vec3(0.005, 0.005, 0.005) + (avgLumMult+0.5)*(glowCol*2.0+vec3(0.01, 0.01, 0.01)))
+	edgeGlow = edgeGlow + 0.4*0.5*edgeHighlightMask*outsideTube*diffused
 	refl = refl + clamp(edgeGlow, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
 
-	// ---- Generated bezel / frame plate (bezel-images.inc, lines 620-762) ----
-	// The pass the glass preset leaves out: the whole area outside the screen is
-	// a lit slab, dark at the top, lit at the bottom, with the side colour
-	// meeting the top/bottom colour in a diagonal crease at each corner and a
-	// thin specular line in the seam where the screen meets it.
-	//
-	// BZL_COLOR_VALUE 10/100 -> HSV(0, 0, 0.1) linearised; BZL_BRIGHTNESS
-	// 30/100; MULT_TOP 0.5, MULT_BOTTOM 2.0, MULT_SIDES 1.0 with both side
-	// multipliers 1.0; BZL_NOISE 30/100.
-	var basePlate float = 0.35573
-	var noiseMask float = clamp(fract(sin(dot(tctr+vec2(1.5, 1.5), vec2(12.9898, 78.233)))*43758.5453), 0.0, 1.0)
-	var baseNoise float = mix(basePlate, 1.5*basePlate*noiseMask, 0.3)
-	var topCol float = 0.5 * 0.3 * baseNoise
-	var botCol float = 2.0 * 0.3 * baseNoise
-	var sidesCol float = 1.0 * 1.0 * 0.3 * baseNoise
-	var albedo float = mix(sidesCol, topCol, topMask)
-	albedo = mix(albedo, botCol, bottomMask)
-	// The corner wedges sit in their own shadow: the surface turns away there.
-	albedo = albedo*(1.0 - 0.62*cornerWedge)
-
-	// The plate's own highlights: 0.2 top / 0.3 bottom / 0.2 sides over width
-	// 0.25 with a 0.5 quadratic control, and the edge set over width 0.8 with a
-	// 0.8/0 control, times the 0.9 edge weight and BZL_INNER_EDGE_HIGHLIGHT 1.
-	var topHiC float = 0.2 * topMask * qb(smoothstep(0.25, 0.0, abs(tctr.x)), 0.5, 0.5)
-	var botHiC float = 0.3 * bottomMask * qb(smoothstep(0.25, 0.0, abs(tctr.x)), 0.5, 0.5)
-	var sidesHiC float = 0.2 * sidesMask * qb(smoothstep(0.25, 0.0, abs(tctr.y)), 0.5, 0.5)
-	var edgeTopC float = 0.2 * topMask * qb(smoothstep(0.8, 0.0, abs(tctr.x)), 0.8, 0.0)
-	var edgeBotC float = 0.3 * bottomMask * qb(smoothstep(0.8, 0.0, abs(tctr.x)), 0.8, 0.0)
-	var edgeSidesC float = 0.2 * sidesMask * qb(smoothstep(0.8, 0.0, abs(tctr.y)), 0.8, 0.0)
-	var edgeHiPlate float = 0.9 * edgeMask * (edgeTopC + edgeBotC + edgeSidesC)
-	var combinedHi float = (1.0+2.5*0.3) * (1.0-noiseMask*2.5*0.3) * (topHiC + botHiC + sidesHiC)
-	var bhm float = 0.01 * combinedHi + 0.01 * edgeHiPlate
-
-	// ---- the slab's shape: a real bevel, lit from the upper left ----
-	// The frame is not a flat fill. Its surface rises out of a groove at the
-	// seam and climbs to a plateau, so the normal turns with distance and the
-	// light lays a gradient on it: shadowed top, lit bottom, a sheen down the
-	// side faces, a specular line in the seam, and a diagonal sweep where the
-	// rounded corners rotate the normal.
-	var frameS float = sdfFrameBox(tctr, aspect, radius*0.001)
-	var hE float = 0.0035
-	var hxP float = bevH(sdfFrameBox(tctr+vec2(hE, 0.0), aspect, radius*0.001))
-	var hxM float = bevH(sdfFrameBox(tctr-vec2(hE, 0.0), aspect, radius*0.001))
-	var hyP float = bevH(sdfFrameBox(tctr+vec2(0.0, hE), aspect, radius*0.001))
-	var hyM float = bevH(sdfFrameBox(tctr-vec2(0.0, hE), aspect, radius*0.001))
-	var gx float = -(hxP - hxM)/(2.0*hE)
-	var gy float = -(hyP - hyM)/(2.0*hE)
-	var nlen float = sqrt(gx*gx + gy*gy + 1.0)
-	var nx float = gx/nlen
-	var ny float = gy/nlen
-	var nz float = 1.0/nlen
-
-	// Key light from the upper left, viewer on the z axis; half vector pre-divided.
-	var ndl float = clamp(nx*(-0.40) + ny*(0.50) + nz*(0.77), 0.0, 1.0)
-	var ndh float = clamp(nx*(-0.213) + ny*(0.266) + nz*(0.941), 0.0, 1.0)
-	var spec float = pow(ndh, 40.0)
-	var grazing float = pow(1.0-nz, 2.5)
-	var diffuse float = 0.10 + 0.90*ndl
-
-	// Ambient occlusion and the fall off towards the window edge: the frame's
-	// outer parts sit in their own shadow.
-	var ao float = 1.0 - 0.60*smoothstep(0.02, 0.20, clamp(frameS, 0.0, 1.0))
-	var sheen float = grazing*0.20*ao
-
-	// The slab is black glass: the shell carries no picture of its own, only the
-	// rim and the fold lines are lit.
-	var body float = albedo*diffuse*ao + sheen*(0.04 + 1.7*albedo)
-	var plate float = body*0.10 + spec*(0.04 + 0.5*albedo) + 0.10*cornerLine*cornerW
-	plate = plate + bhm*0.10
-
-	// The seam between screen and plate: a static specular line shaped by the
-	// glass edge mask and its per-side weights (0.9 edge, 0.6 top, 1.0 bottom,
-	// 0.7 sides). The preset's own version of this line only comes from the
-	// reflection (glass border edge colour), so with the picture dark the seam
-	// would vanish; SEAM is the standing light in that gap.
-	plate = plate + SEAM*edgeHi*outsideTube
-
-	// Cut the plate out at the tube 0.4% wider than the screen: that sliver is
-	// the seam where the plate's specular line shows between screen and bezel.
-	var tubeContracted float = cornerMask((tcur-vec2(0.5, 0.5))*1.004+vec2(0.5, 0.5), aspect, radius, 0.99)
-	var plateTerm vec3 = vec3(clamp(plate, 0.0, 1.0), clamp(plate, 0.0, 1.0), clamp(plate, 0.0, 1.0)) * (1.0 - tubeContracted)
-
-	// The CRT itself, outside the tube's rounded box removed.
+	// ---- CRT: tube_edge_shadow_mult * (1 - outside_tube_mask_wider), then TUBE_MASK ----
 	var crt vec3 = layerSample(pos*1.0001).rgb
-	crt = crt * (1.0 - outsideWider)
-	crt = crt * tubeMask
+	crt = crt*(1.0-outsideWider)
+	crt = crt*tubeMask
 	crt = clamp(crt, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
 
-	// HSM_Delinearize(frag, 2.2): this is the chain's last pass. The shell is
-	// black, so the broad bezel reflection is cut back to the rim; the fold
-	// reflection.inc, the glass branch: the corner fold is fed from the
-	// fullscreen glow pass and gated by the corner fade mask, whose own value
-	// multiplies in again (hence the squared feel of the parameter).
-	var fadeToCornerRefl float = smoothstep(0.5*REFLCORNERFADEDIST, -0.5*REFLCORNERFADEDIST, outsideRatio)
-	var cornerFadeMask float = (topCornerMask + botCornerMask)*REFLCORNERFADE*fadeToCornerRefl*2.0
-	var cornerTerm vec3 = clamp(REFLCORNERFADE*100.0*glowSample*cornerFadeMask*outsideTube, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
-
-	var shellRefl vec3 = clamp(refl*0.05 + refl*edgeMask*0.9, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
-
-	var out vec3 = plateTerm + crt + shellRefl + cornerTerm
+	// ---- the background layer: BackgroundImage = TopLayerImageGradient (its
+	// pixels are 8/255), at BG_OPACITY 1 with BLEND_MODE 1, premultiplied ----
+	var bg vec3 = vec3(0.0, 0.0, 0.0)
+	var bgA float = outsideWider*(1.0-edgeMask)
+	var outLin vec3 = crt*(1.0-bgA) + bg
+	var out vec3 = clamp(outLin, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)) + refl
 
 	var disp vec3 = pow3c(max(out, vec3(0.0, 0.0, 0.0)), 0.45454545)
 	return vec4(disp, 1.0)

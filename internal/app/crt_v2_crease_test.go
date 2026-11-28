@@ -10,10 +10,10 @@ import (
 	"github.com/egoist/mygo/ui/shader"
 )
 
-// TestCRTV2CreaseArc measures the crease around the top-left corner: across the
-// notch it walks the ring the pass draws, and compares it with the glass a few
-// pixels outside it and with the corner just inside it. A crease reads as a seam
-// when it is brighter than both.
+// TestCRTV2CreaseArc measures the crease around all four corners: across each
+// notch it walks the ring the pass draws, and compares it with the glass outside
+// it and with the corner just inside it. The crease reads as a seam when the ring
+// is brighter than both, and all four corners have to come out the same.
 func TestCRTV2CreaseArc(t *testing.T) {
 	src := image.NewRGBA(image.Rect(0, 0, 320, 224))
 	for y := 0; y < 224; y++ {
@@ -68,40 +68,51 @@ func TestCRTV2CreaseArc(t *testing.T) {
 	lllx, llly := fffx-kkk, fffy-kkk
 	mmm := kkk + 0.6*0.01
 
-	// at walks out from the notch's point and reads the pixel there.
-	at := func(deg float64, r float64) int {
+	// at walks out from the notch's point, in the quadrant ddd picks, and reads
+	// the pixel there.
+	at := func(sx, sy, deg, r float64) int {
 		ra := deg * math.Pi / 180
 		ex := lllx + r*math.Cos(ra)
 		ey := llly + r*math.Sin(ra)
-		return lum(int((0.5-ex/aaa)*float64(w)), int((0.5-ey)*float64(h)))
+		return lum(int((0.5+sx*ex/aaa)*float64(w)), int((0.5+sy*ey)*float64(h)))
 	}
 
-	ang, ring, out, in := []int{}, []int{}, []int{}, []int{}
-	for deg := 0.0; deg <= 90; deg += 5 {
-		ang = append(ang, int(deg))
-		rv := -1
-		for r := mmm - 0.006; r <= mmm+0.006; r += 0.001 {
-			if v := at(deg, r); v > rv {
-				rv = v
+	type corner struct {
+		name string
+		sx   float64
+		sy   float64
+	}
+	corners := []corner{{"top-left", -1, -1}, {"top-right", 1, -1}, {"bottom-left", -1, 1}, {"bottom-right", 1, 1}}
+	worst := 100
+	for _, cn := range corners {
+		ring, out, in := []int{}, []int{}, []int{}
+		for deg := 0.0; deg <= 90; deg += 5 {
+			rv := -1
+			for r := mmm - 0.006; r <= mmm+0.006; r += 0.001 {
+				if v := at(cn.sx, cn.sy, deg, r); v > rv {
+					rv = v
+				}
+			}
+			ring = append(ring, rv)
+			out = append(out, at(cn.sx, cn.sy, deg, mmm+0.02))
+			in = append(in, at(cn.sx, cn.sy, deg, mmm-0.02))
+		}
+		t.Logf("%s ring   : %v", cn.name, ring)
+		t.Logf("%s outside: %v", cn.name, out)
+		t.Logf("%s inside : %v", cn.name, in)
+
+		beats := 0
+		for i := range ring {
+			if ring[i] > out[i] && ring[i] > in[i] {
+				beats++
 			}
 		}
-		ring = append(ring, rv)
-		out = append(out, at(deg, mmm+0.02))
-		in = append(in, at(deg, mmm-0.02))
-	}
-	t.Logf("angle  : %v", ang)
-	t.Logf("inside : %v", in)
-	t.Logf("ring   : %v", ring)
-	t.Logf("outside: %v", out)
-
-	beats := 0
-	for i := range ring {
-		if ring[i] > out[i] && ring[i] > in[i] {
-			beats++
+		t.Logf("%s: the ring beats both neighbours at %d of %d angles", cn.name, beats, len(ring))
+		if beats < worst {
+			worst = beats
 		}
 	}
-	t.Logf("the ring beats both neighbours at %d of %d angles", beats, len(ring))
-	if beats < len(ring)*2/3 {
-		t.Errorf("the crease is not a seam: it beats its neighbours at only %d of %d angles", beats, len(ring))
+	if worst < 15 {
+		t.Errorf("a corner's crease is not a seam: the weakest corner beats its neighbours at only %d of 19 angles", worst)
 	}
 }

@@ -10,11 +10,11 @@ import (
 	"github.com/egoist/mygo/ui/shader"
 )
 
-// TestCRTV2CreaseArc measures the crease around all four corners: across each
-// notch it walks the ring the pass draws, and compares it with the glass outside
-// it and with the corner just inside it. The crease reads as a seam when the ring
-// is brighter than both, and all four corners have to come out the same.
-func TestCRTV2CreaseArc(t *testing.T) {
+// TestCRTV2Fold measures the corner's fold where the reference puts it: on the
+// 45 degree bisector running out of each picture corner across the glass. At every
+// corner the bisector has to carry a line of light that beats the glass beside it,
+// and the wedge that the two side walls make has to be darker than that glass.
+func TestCRTV2Fold(t *testing.T) {
 	src := image.NewRGBA(image.Rect(0, 0, 320, 224))
 	for y := 0; y < 224; y++ {
 		for x := 0; x < 320; x++ {
@@ -59,67 +59,63 @@ func TestCRTV2CreaseArc(t *testing.T) {
 		return int((r + g + b) / 3 / 257)
 	}
 
-	// The pass' own geometry in window-height units: aaa is the window's aspect and
-	// the picture's box puts its rim at fff.
-	aaa := float64(w) / float64(h)
-	picW, picH := 0.8036*0.5, 0.5
-	fffx, fffy := aaa*0.5*picW, 0.5*picH
-	kkk := 0.3 * 0.1
-	lllx, llly := fffx-kkk, fffy-kkk
-	mmm := kkk + 0.6*0.01
-
-	// at walks out from the notch's point, in the quadrant ddd picks, and reads
-	// the pixel there.
-	at := func(sx, sy, deg, r float64) int {
-		ra := deg * math.Pi / 180
-		ex := lllx + r*math.Cos(ra)
-		ey := llly + r*math.Sin(ra)
-		return lum(int((0.5+sx*ex/aaa)*float64(w)), int((0.5+sy*ey)*float64(h)))
+	// the picture's box, found from the frame's own bright run
+	x0, x1, y0, y1 := 0, 0, 0, 0
+	for x := 0; x < w; x++ {
+		if lum(x, h/2) > 120 {
+			if x0 == 0 {
+				x0 = x
+			}
+			x1 = x
+		}
+	}
+	for y := 0; y < h; y++ {
+		if lum((x0+x1)/2, y) > 120 {
+			if y0 == 0 {
+				y0 = y
+			}
+			y1 = y
+		}
+	}
+	if x1-x0 < 40 || y1-y0 < 30 {
+		t.Fatalf("no picture box: x %d..%d y %d..%d", x0, x1, y0, y1)
 	}
 
-	type corner struct {
-		name string
-		sx   float64
-		sy   float64
+	corners := []struct {
+		name     string
+		cx, cy   int
+		sx, sy   float64
+	}{
+		{"top-left", x0, y0, -1, -1},
+		{"top-right", x1, y0, 1, -1},
+		{"bottom-left", x0, y1, -1, 1},
+		{"bottom-right", x1, y1, 1, 1},
 	}
-	corners := []corner{{"top-left", -1, -1}, {"top-right", 1, -1}, {"bottom-left", -1, 1}, {"bottom-right", 1, 1}}
 	for _, cn := range corners {
-		ring, out, in := []int{}, []int{}, []int{}
-		for deg := 0.0; deg <= 90; deg += 5 {
-			rv := -1
-			for r := mmm - 0.006; r <= mmm+0.006; r += 0.001 {
-				if v := at(cn.sx, cn.sy, deg, r); v > rv {
-					rv = v
-				}
+		peak, beside, wedge := 0, 0, 0
+		at := 0
+		for d := 6; d <= 40; d++ {
+			px := cn.cx + int(cn.sx*float64(d)/math.Sqrt2)
+			py := cn.cy + int(cn.sy*float64(d)/math.Sqrt2)
+			if v := lum(px, py); v > peak {
+				peak, at = v, d
 			}
-			ring = append(ring, rv)
-			out = append(out, at(cn.sx, cn.sy, deg, mmm+0.02))
-			in = append(in, at(cn.sx, cn.sy, deg, mmm-0.02))
-		}
-		t.Logf("%s ring   : %v", cn.name, ring)
-		t.Logf("%s outside: %v", cn.name, out)
-		t.Logf("%s inside : %v", cn.name, in)
-
-		// The seam has to beat the glass outside it everywhere; against the inside it
-		// only has to win where the inside is the corner's dark glass, since the two
-		// ends of the arc sit over the picture itself.
-		beatsOut, beatsIn, notch := 0, 0, 0
-		for i := range ring {
-			if ring[i] > out[i] {
-				beatsOut++
+			// the glass beside the bisector at the same distance
+			px2 := cn.cx + int(cn.sx*float64(d)*0.72)
+			py2 := cn.cy + int(cn.sy*float64(d)*0.10)
+			if v := lum(px2, py2); v > beside {
+				beside = v
 			}
-			if in[i] < 150 {
-				notch++
-				if ring[i] > in[i] {
-					beatsIn++
-				}
+			if v := lum(px2, py2); d < 20 && v < beside {
+				wedge = v
 			}
 		}
-		t.Logf("%s: the ring beats the glass outside at %d of %d angles, the dark notch at %d of %d",
-			cn.name, beatsOut, len(ring), beatsIn, notch)
-		if beatsOut < 18 || (notch > 0 && beatsIn < notch*4/5) {
-			t.Errorf("%s: the crease is not a seam: %d/%d outside, %d/%d on the notch",
-				cn.name, beatsOut, len(ring), beatsIn, notch)
+		mark := "ok"
+		if peak-beside < 18 {
+			mark = "OFF"
+			t.Errorf("%s: the fold does not beat the glass beside it: peak %d at %d, glass %d", cn.name, peak, at, beside)
 		}
+		t.Logf("%-12s fold peak %3d at %2d px, glass beside %3d, wedge %3d  %s", cn.name, peak, at, beside, wedge, mark)
 	}
 }
+

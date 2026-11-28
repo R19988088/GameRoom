@@ -399,58 +399,58 @@ func LayerEffect(pos vec2) vec4 {
 		zz = mix(zz, iii*jjj, vec3(fade))
 	}
 
-	// ---- the corner, in the frame the rim is measured in ----
-	// fff is the picture's corner and eee counts from the window's centre in window
-	// heights, so the corner's radius is CORNER*0.25 of the picture's height and the
-	// cut, the wedge and the crease all sit on that one arc.
+	// ---- the corner ----
+	// Two different things live here, and the reference keeps them apart: the picture
+	// ends in a small rounded cut, and the glass around it turns at the corner, where
+	// the two side walls meet on the 45 degree bisector. That fold is the only place
+	// in the corner that catches the light; the wedge around it is the darkest part
+	// of the frame.
 	dirShade := 1.0 - 0.58*clamp((fuv.y-0.5)*2.0, 0.0, 1.0)
-	rrf := CORNER * 0.25 * PIC_H
+	pxu := 1.0 / sz.y
+	rrf := CORNER * 0.16 * PIC_H
 	if rrf > 0.002 {
-		pxu := 1.0 / sz.y
-
-		// The wedge: a corner that has turned away from the room takes no light, so
-		// the corner is the darkest part of the frame, deepest at its own point and
-		// gone well before the flat faces. It reaches the glass as it does the picture.
-		wdf := clamp(1.0 - length(eee-fff)/(rrf*2.2), 0.0, 1.0)
-		wdf = wdf * wdf
-		zz = zz * (1.0 - clamp(B_CORNER*1.8, 0.0, 0.95)*wdf*dirShade)
-
 		ctrf := vec2(fff.x-rrf, fff.y-rrf)
 		dfr := length(eee-ctrf)
 		if inPic && abs(eee.x-fff.x) < rrf && abs(eee.y-fff.y) < rrf {
-			// the cut: the picture stops at the arc, a pixel of falloff; only the
-			// corner square is cut, the rest of the picture is untouched
+			// the cut: the picture stops at the arc, a pixel of falloff
 			zz = zz * clamp((rrf-dfr)/pxu + 0.5, 0.0, 1.0)
 		}
+	}
 
-		// the crease: on the cut itself, carrying the picture just inside it at
-		// grazing incidence - the full mirror, and its glint, over the wedge
-		// only the corner square's quarter of the ring is crease; the rest of the
-		// circle lies in the glass and belongs to no fold
-		lpf := clamp((rrf*0.09 - abs(dfr-rrf))/pxu + 0.5, 0.0, 1.0)
-		if abs(eee.x-fff.x) > rrf || abs(eee.y-fff.y) > rrf {
-			lpf = 0.0
-		}
-		if lpf > 0.0 {
-			qf := eee - ctrf
-			qf = qf / max(length(qf), 1e-4)
-			ctr2 := ctrf + qf*(rrf*0.55)
-			sxf := 1.0
-			syf := 1.0
-			if fuv.x < 0.5 {
-				sxf = -1.0
-			}
-			if fuv.y < 0.5 {
-				syf = -1.0
-			}
-			suv := vec2(0.5 + sxf*(ctr2.x/aaa), 0.5 + syf*ctr2.y)
-			sc := sampledPic(clamp(suv, vec2(0.0, 0.0), vec2(1.0, 1.0)), isz)
-			zz = mix(zz, clamp(sc*sc*(1.0+B_CORNER*0.7), 0.0, 1.0), vec3(lpf*dirShade))
+	// The glass's corner, in the rim's own units: axf/ayf are how far this point is
+	// into the glass past the picture's sides, and the fold runs where they are equal.
+	wxc := 0.5*aaa - fff.x
+	wyc := 0.5 - fff.y
+	axf := eee.x - fff.x
+	ayf := eee.y - fff.y
+	if axf > -0.002 && ayf > -0.002 {
+		wgc := min(wxc, wyc)
+		// the wedge: the glass turns away from the room on both arms at once, so the
+		// corner is darker than either side and darkest at its point
+		wdg := clamp(1.0 - max(axf, ayf)/max(wgc*1.7, 1e-3), 0.0, 1.0)
+		wdg = wdg * wdg
+		zz = zz * (1.0 - clamp(B_CORNER*1.4, 0.0, 0.9)*wdg*dirShade)
+
+		// the fold: a line of light on the bisector, the full mirror at grazing
+		// the fold is short: it runs from the picture's corner out across the glass and
+		// dies at the bezel's own width
+		// the fold starts as a hairline at the picture's corner and opens into a wedge
+		// as it runs out across the glass, fading as it goes
+		depthf := clamp(max(axf,ayf)/(wgc*1.1), 0.0, 1.0)
+		fw := pxu * (3.0 + 30.0*depthf)
+		fold := clamp(1.0 - abs(axf-ayf)/fw, 0.0, 1.0)
+		fold = fold * fold
+		fold = fold * (1.0-depthf) * (1.0-depthf) * dirShade
+		if fold > 0.0 {
+			zz = clamp(zz*(1.0 + fold*2.2) + vec3(fold*0.06), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
 		}
 	}
 	return vec4(pow(zz, vec3(1.0/2.2)), 1.0)
 }
 `
+
+
+
 
 
 

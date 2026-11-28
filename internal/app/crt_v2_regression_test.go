@@ -1,10 +1,8 @@
 package app
 
 import (
-	"fmt"
 	"image"
 	"image/color"
-	"math"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -113,70 +111,7 @@ func TestCRTV2Regression(t *testing.T) {
 		t.Logf("%-22s %3d  (pinned %3d ±%2d)  %s", r.name, r.got, r.expect, r.tol, mark)
 	}
 
-	// Each corner: the notch a couple of pixels inside it, and the peak of the crease
-	// on the ring.
-	aaa := float64(w) / float64(h)
-	fffx, fffy := aaa*0.5*(0.8036*0.5), 0.5*0.5
-	kkk := 0.3 * 0.1
-	lllx, llly := fffx-kkk, fffy-kkk
-	mmm := kkk + 0.6*0.01
-	corners := []struct {
-		name string
-		sx   float64
-		sy   float64
-		notch    int
-		notchTol int
-		peakMin  int
-		peakMax  int
-	}{
-		{"top-left", -1, -1, 0, 6, 180, 222},
-		{"top-right", 1, -1, 0, 6, 180, 222},
-		{"bottom-left", -1, 1, 0, 6, 180, 222},
-		{"bottom-right", 1, 1, 0, 6, 180, 222},
-	}
-	for _, cn := range corners {
-		// The corner itself: the darkest pixel on the diagonal from the picture's
-		// corner inwards, which is the cut color-adjust makes and the shade PP puts
-		// over it.
-		dark := 255
-		for d := 0; d <= 14; d++ {
-			px := x0 + d
-			if cn.sx > 0 {
-				px = x1 - d
-			}
-			py := y0 + d
-			if cn.sy > 0 {
-				py = y1 - d
-			}
-			if v := lum(px, py); v >= 0 && v < dark {
-				dark = v
-			}
-		}
-		in := dark
-		peak, at := 0, ""
-		for deg := 0.0; deg <= 90; deg += 5 {
-			for r := mmm - 0.008; r <= mmm+0.008; r += 0.001 {
-				ra := deg * math.Pi / 180
-				px := int((0.5 + cn.sx*(lllx+r*math.Cos(ra))/aaa) * float64(w))
-				py := int((0.5 + cn.sy*(llly+r*math.Sin(ra))) * float64(h))
-				if v := lum(px, py); v > peak {
-					peak, at = v, fmt.Sprintf("%.0f deg", deg)
-				}
-			}
-		}
-		d := in - cn.notch
-		if d < 0 {
-			d = -d
-		}
-		mark := "ok"
-		if d > cn.notchTol || peak < cn.peakMin || peak > cn.peakMax {
-			mark = "OFF"
-			bad++
-		}
-		t.Logf("%-12s notch %3d (pinned %3d ±%d), crease peak %3d at %-7s (pinned %d..%d)  %s",
-			cn.name, in, cn.notch, cn.notchTol, peak, at, cn.peakMin, cn.peakMax, mark)
-	}
-
+	// The corner's own geometry (the cut, the wedge and the fold) is TestCRTV2Fold's
 	if x0 < 140 || x0 > 147 || y0 < 64 || y0 > 71 {
 		t.Errorf("the picture's box moved: x %d, y %d", x0, y0)
 	}
@@ -184,11 +119,4 @@ func TestCRTV2Regression(t *testing.T) {
 		t.Errorf("%d rows are off the pinned table", bad)
 	}
 }
-
-
-
-
-
-
-
 

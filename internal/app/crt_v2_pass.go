@@ -381,39 +381,41 @@ func LayerEffect(pos vec2) vec4 {
 
 	kkk := CORNER * 0.1
 	lll := fff - vec2(kkk, kkk)
+	// The corners sit in the same shade the faces do: the light comes from above,
+	// so the two lower corners are the darker pair.
+	dirShade := 1.0 - 0.58*clamp((fuv.y-0.5)*2.0, 0.0, 1.0)
+	// The corner wedge: glass turns away from the room there and takes no light, so
+	// the corner is the darkest part of the frame. Its reach is CORNER's own radius,
+	// tripled, because a crease you cannot see is not a crease.
+	q := eee - fff
+	wedge := clamp(1.0 - length(q)/(kkk*3.0), 0.0, 1.0)
+	wedge = wedge * wedge
+	zz = zz * (1.0 - clamp(B_CORNER, 0.0, 1.0)*0.95*wedge*dirShade)
+
 	if eee.x > lll.x && eee.y > lll.y {
 		mmm := kkk + E_OFFSET*0.01
 		eeeD := sqrt(dot(eee-lll, eee-lll))
 		nnn := eeeD - mmm
-		// The corner itself: farthest from the picture's rim at the notch's own
-		// point, nothing left of it at the notch's edge. Glass in a corner is the
-		// one place light does not come back to, so it goes dark by B_CORNER.
-		// The corners sit in the same shade the faces do: the light comes from above,
-		// so the two lower corners are the darker pair.
-		dirShade := 1.0 - 0.58*clamp((fuv.y-0.5)*2.0, 0.0, 1.0)
-		deep := clamp(1.0 - eeeD/mmm, 0.0, 1.0)
-		zz = zz * (1.0 - clamp(B_CORNER, 0.0, 1.0)*0.92*deep*deep)
 
-		// The seam: a band one E_OFFSET wide on the ring itself, carrying the
-		// corner's own mirror at grazing incidence. It is drawn on both sides of the
-		// ring, so the fold reads as a line of light whether the crease falls on the
-		// picture or in the glass.
-		seamW := clamp(1.0 - abs(nnn)/(E_OFFSET*0.01*1.5), 0.0, 1.0)
+		// The seam: the fold where the wedge meets the flat face carries the corner's
+		// own mirror at grazing incidence — the full reflection, not the flat face's
+		// REFLECTION². Its width is half the corner radius, so it reads as a line of
+		// light and not as a hairline.
+		seamW := clamp(1.0 - abs(nnn)/(kkk*0.55), 0.0, 1.0)
 		seamW = seamW * seamW
 		// Along the arc the fold is deepest at its middle, where the surface is turned
-		// hardest, and thins to the two ends that meet the flat sides: dir.x*dir.y is
-		// zero at those ends and one at the diagonal.
+		// hardest, and thins to the two ends that meet the flat sides.
 		dirx := (eee.x - lll.x) / max(eeeD, 1e-4)
 		diry := (eee.y - lll.y) / max(eeeD, 1e-4)
 		seamW = seamW * clamp(8.0*dirx*diry, 0.0, 1.0)
 		seamW = seamW * dirShade
 		if seamW > 0.0 {
-			cq := eee * 0.95
+			cq := eee * 0.82
 			cq.x = cq.x / aaa
 			cq = cq * ddd
 			cq = cq + vec2(0.5, 0.5)
 			cqm := sampledPic(cq, isz)
-			zz = mix(zz, cqm*cqm, vec3(seamW))
+			zz = mix(zz, clamp(cqm*cqm*(1.0+B_CORNER*1.8), 0.0, 1.0), vec3(seamW))
 		}
 
 		if nnn > 0.0 {
@@ -457,5 +459,7 @@ func LayerEffect(pos vec2) vec4 {
 	return vec4(pow(zz, vec3(1.0/2.2)), 1.0)
 }
 `
+
+
 
 

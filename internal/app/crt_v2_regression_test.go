@@ -129,10 +129,10 @@ func TestCRTV2Regression(t *testing.T) {
 		peakMin  int
 		peakMax  int
 	}{
-		{"top-left", -1, -1, 112, 12, 195, 225},
-		{"top-right", 1, -1, 118, 12, 195, 225},
-		{"bottom-left", -1, 1, 112, 12, 190, 225},
-		{"bottom-right", 1, 1, 118, 12, 190, 225},
+		{"top-left", -1, -1, 122, 12, 215, 250},
+		{"top-right", 1, -1, 122, 12, 215, 250},
+		{"bottom-left", -1, 1, 122, 12, 195, 235},
+		{"bottom-right", 1, 1, 122, 12, 195, 235},
 	}
 	for _, cn := range corners {
 		// The corner itself: the darkest pixel on the diagonal from the picture's
@@ -184,6 +184,7 @@ func TestCRTV2Regression(t *testing.T) {
 		t.Errorf("%d rows are off the pinned table", bad)
 	}
 }
+
 
 
 

@@ -52,6 +52,8 @@ var TUBEY float
 var OUTA float
 var AVGLUM float
 var SEAM float
+var REFLCORNERFADE float
+var REFLCORNERFADEDIST float
 
 // HSM_GetStoichaicBlurredSample with HSM_REFLECT_NOISE_SAMPLES = 4 (> 2.5),
 // which is twelve taps each weighted 1/12. HSM_rand is a chained inout float
@@ -195,22 +197,25 @@ func LayerEffect(pos vec2) vec4 {
 	var shifted vec2 = ocw - perp*(wCrease*0.5)
 	var dirShifted vec2 = crease - perp*(wCrease*0.5)
 	var distShifted float = distLine(shifted.x, shifted.y, 1.0, dirShifted.y/dirShifted.x, 0.0)
+	// reflection.inc's distance_from_crease: the unshifted crease line.
+	var distCrease float = distLine(ocw.x, ocw.y, 1.0, crease.y/crease.x, 0.0)
 
-	// ---- the corner fold: corners darken, the fold line keeps a specular ----
-	// The crease runs at 45 degrees through each corner box, where |x| - 0.5
-	// equals |y| - 0.5. Away from that line the corner wedge drops into shadow;
-	// on it the fold is facing the light and carries a glossy line.
+	var topHalf float = smoothstep(0.55, 0.5, tcur.y)
+
+	// ---- the corner fold: reflection.inc's corner crease ----
+	// corner_mask = smoothstep(corner_fade_width/2, 0, distance_from_crease): one
+	// on the fold line, receding to nothing over half the crease width. It splits
+	// into the top and bottom corner masks, which is what the corner reflection
+	// and the corner's own light are gated by.
+	var cornerLine float = smoothstep(wCrease*0.5, 0.0, distCrease)
+	var topCornerMask float = cornerLine*topHalf
+	var botCornerMask float = cornerLine*(1.0-topHalf)
+	// The corner's darkening: outside the fold line the corner wedge turns away.
 	var cxr float = clamp(abs(tctr.x)*2.0, 0.0, 1.0)
 	var cyr float = clamp(abs(tctr.y)*2.0, 0.0, 1.0)
 	var cornerW float = smoothstep(0.45, 0.92, cxr)*smoothstep(0.45, 0.92, cyr)
-	var cdF float = abs(ocw.x - ocw.y)*0.7071
-	var cwid float = wCrease*0.5 + 0.0015
-	var cr float = clamp(cdF/cwid, 0.0, 1.0)
-	var cornerGate float = cornerW*outsideTube
-	var creaseRidge float = (1.0-smoothstep(0.0, 0.35, cr))*cornerGate
-	var cornerWedge float = smoothstep(0.35, 1.0, cr)*cornerGate
+	var cornerWedge float = (1.0-cornerLine)*cornerW*outsideTube
 
-	var topHalf float = smoothstep(0.55, 0.5, tcur.y)
 	var tbvs float = 1.0
 	if dot(norm2(shifted), norm2(dirShifted)) > 0.0 {
 		tbvs = 1.0 - smoothstep(0.0, wCrease*0.5, distShifted)
@@ -353,11 +358,11 @@ func LayerEffect(pos vec2) vec4 {
 	var ao float = 1.0 - 0.60*smoothstep(0.02, 0.20, clamp(frameS, 0.0, 1.0))
 	var sheen float = grazing*0.20*ao
 
-	// The slab is dark glass over the picture; the reflection supplies the
-	// colour, so the frame's own light stays low and the highlights read.
+	// The slab is black glass: the shell carries no picture of its own, only the
+	// rim and the fold lines are lit.
 	var body float = albedo*diffuse*ao + sheen*(0.04 + 1.7*albedo)
-	var plate float = body*0.42 + spec*(0.12 + 2.4*albedo) + 0.34*creaseRidge
-	plate = plate + bhm*0.35
+	var plate float = body*0.10 + spec*(0.04 + 0.5*albedo) + 0.10*cornerLine*cornerW
+	plate = plate + bhm*0.10
 
 	// The seam between screen and plate: a static specular line shaped by the
 	// glass edge mask and its per-side weights (0.9 edge, 0.6 top, 1.0 bottom,
@@ -377,9 +382,18 @@ func LayerEffect(pos vec2) vec4 {
 	crt = crt * tubeMask
 	crt = clamp(crt, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
 
-	// HSM_Delinearize(frag, 2.2): this is the chain's last pass. Plate and CRT
-	// are both linear, the reflection is added on top of the composite.
-	var out vec3 = plateTerm + crt + refl
+	// HSM_Delinearize(frag, 2.2): this is the chain's last pass. The shell is
+	// black, so the broad bezel reflection is cut back to the rim; the fold
+	// reflection.inc, the glass branch: the corner fold is fed from the
+	// fullscreen glow pass and gated by the corner fade mask, whose own value
+	// multiplies in again (hence the squared feel of the parameter).
+	var fadeToCornerRefl float = smoothstep(0.5*REFLCORNERFADEDIST, -0.5*REFLCORNERFADEDIST, outsideRatio)
+	var cornerFadeMask float = (topCornerMask + botCornerMask)*REFLCORNERFADE*fadeToCornerRefl*2.0
+	var cornerTerm vec3 = clamp(REFLCORNERFADE*100.0*glowSample*cornerFadeMask*outsideTube, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
+
+	var shellRefl vec3 = clamp(refl*0.05 + refl*edgeMask*0.9, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
+
+	var out vec3 = plateTerm + crt + shellRefl + cornerTerm
 
 	var disp vec3 = pow3c(max(out, vec3(0.0, 0.0, 0.0)), 0.45454545)
 	return vec4(disp, 1.0)

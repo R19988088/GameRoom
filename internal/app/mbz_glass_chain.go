@@ -44,6 +44,15 @@ type mbzGlassShaders struct {
 // highlight at all; this keeps a small one there whatever the picture is.
 const mbzSeamGlow = 0.10
 
+// reflection.inc: HSM_REFLECT_CORNER_FADE is global/100 (UI default 10) and
+// HSM_REFLECT_CORNER_FADE_DISTANCE is global/100 (default 100). The preset sets
+// CORNER_FADE to 0; the corner fold's reflection needs it, so the parameter's
+// own default is used instead.
+const (
+	mbzCornerFade     = 0.10
+	mbzCornerFadeDist = 1.0
+)
+
 func blankBitmap(w, h int) *ui.Bitmap {
 	return ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, w, h)))
 }
@@ -198,7 +207,8 @@ func (a *App) paintGlass(p *ui.Painter, w, h float32) {
 		Images:   [4]*ui.Bitmap{ch.bv.Bitmap()},
 	})
 
-	compU := map[string]any{"AVGLUM": ch.averageLuma(a.gameImg, a.gameFrames), "SEAM": float32(mbzSeamGlow)}
+	compU := map[string]any{"AVGLUM": ch.averageLuma(a.gameImg, a.gameFrames), "SEAM": float32(mbzSeamGlow),
+		"REFLCORNERFADE": float32(mbzCornerFade), "REFLCORNERFADEDIST": float32(mbzCornerFadeDist)}
 	for k, v := range geom {
 		compU[k] = v
 	}

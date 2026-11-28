@@ -51,12 +51,47 @@ var TUBEX float
 var TUBEY float
 var OUTA float
 var AVGLUM float
+var SEAM float
 
 // HSM_GetStoichaicBlurredSample with HSM_REFLECT_NOISE_SAMPLES = 4 (> 2.5),
 // which is twelve taps each weighted 1/12. HSM_rand is a chained inout float
 // recurrence, so the twelve offsets are one deterministic sequence.
 // p = blur_ratio * max_blur_size / SourceSize.y, and pass 38's source is pass
 // 37, so SourceSize.y is 12 whatever size the window is.
+// sdfFrameBox: signed distance to the screen's rounded rectangle, in the same
+// units as tcur (whole height = 1). Negative inside the tube, positive outside.
+func sdfFrameBox(u vec2, aspect float, r float) float {
+	var qx float = abs(u.x)*aspect - (0.5*aspect - r)
+	var qy float = abs(u.y) - (0.5 - r)
+	var px float
+	if qx > 0.0 {
+		px = qx
+	}
+	var py float
+	if qy > 0.0 {
+		py = qy
+	}
+	var outside float = sqrt(px*px + py*py)
+	var inner float = qx
+	if qy > qx {
+		inner = qy
+	}
+	if inner > 0.0 {
+		inner = 0.0
+	}
+	return outside + inner - r
+}
+
+// bevH: the frame's cross section, height in the same units as the distance.
+// It rises to a lip just outside the seam, then falls away towards the window
+// edge, so the surface turns outwards as it goes: the lip catches the light and
+// the outer reach of the frame sits in its own shadow.
+func bevH(s float) float {
+	var lip float = 0.055*smoothstep(0.004, 0.055, s)
+	var fall float = -0.085*smoothstep(0.06, 0.34, s)
+	return lip + fall
+}
+
 func pow3c(c vec3, e float) vec3 {
 	return vec3(pow(c.x, e), pow(c.y, e), pow(c.z, e))
 }
@@ -96,9 +131,12 @@ func LayerEffect(pos vec2) vec4 {
 	uv := pos / size
 
 	// UNFLIPPED_VIEWPORT_COORD = vTexCoord * 1.0001 in Mega Bezel's vertex
-	// shader; every texture lookup below uses it.
+	// shader; every texture lookup below uses it. The masks use the viewport
+	// coordinate in its own orientation (y = 0 at the top), which is what Mega
+	// Bezel's tube_curved_coord is too — only the screen pass needs the flip
+	// back into bitmap rows.
 	var coord vec2 = uv * 1.0001
-	v := vec2(uv.x, 1.0-uv.y)
+	v := uv
 	aspect := SSX*OUTA/SSY
 	sc := vec2((v.x-SPX)/SSX, (v.y-SPY)/SSY)
 
@@ -125,8 +163,10 @@ func LayerEffect(pos vec2) vec4 {
 
 	// Corner crease: the direction from the inner corner to the bezel's outer
 	// corner, which splits each corner into sides and top/bottom. The bezel's
-	// outer position is 0, so its shift term drops out.
-	var crease vec2 = vec2(0.5, -0.5)/vec2(1.08732, 1.10780) - vec2(0.5, -0.5)
+	// outer position is 0, so its shift term drops out. The preset sets
+	// BZL_WIDTH and BZL_HEIGHT to 3000, i.e. 3000 * 0.0008624 / 0.0008732 =
+	// 2.5872 / 2.6196, so the divisors are BZL_HEIGHT + 1 and BZL_WIDTH + 1.
+	var crease vec2 = vec2(0.5, -0.5)/vec2(3.6196, 3.5872) - vec2(0.5, -0.5)
 	crease = crease*vec2(aspect, 1.0)
 	var aspOffset float = 1.5
 	if aspect > 1.0 {
@@ -235,14 +275,93 @@ func LayerEffect(pos vec2) vec4 {
 	edgeGlow = edgeGlow + 0.4*0.5*edgeHi*outsideTube*diffused
 	refl = refl + clamp(edgeGlow, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
 
+	// ---- Generated bezel / frame plate (bezel-images.inc, lines 620-762) ----
+	// The pass the glass preset leaves out: the whole area outside the screen is
+	// a lit slab, dark at the top, lit at the bottom, with the side colour
+	// meeting the top/bottom colour in a diagonal crease at each corner and a
+	// thin specular line in the seam where the screen meets it.
+	//
+	// BZL_COLOR_VALUE 10/100 -> HSV(0, 0, 0.1) linearised; BZL_BRIGHTNESS
+	// 30/100; MULT_TOP 0.5, MULT_BOTTOM 2.0, MULT_SIDES 1.0 with both side
+	// multipliers 1.0; BZL_NOISE 30/100.
+	var basePlate float = 0.35573
+	var noiseMask float = clamp(fract(sin(dot(tctr+vec2(1.5, 1.5), vec2(12.9898, 78.233)))*43758.5453), 0.0, 1.0)
+	var baseNoise float = mix(basePlate, 1.5*basePlate*noiseMask, 0.3)
+	var topCol float = 0.5 * 0.3 * baseNoise
+	var botCol float = 2.0 * 0.3 * baseNoise
+	var sidesCol float = 1.0 * 1.0 * 0.3 * baseNoise
+	var albedo float = mix(sidesCol, topCol, topMask)
+	albedo = mix(albedo, botCol, bottomMask)
+
+	// The plate's own highlights: 0.2 top / 0.3 bottom / 0.2 sides over width
+	// 0.25 with a 0.5 quadratic control, and the edge set over width 0.8 with a
+	// 0.8/0 control, times the 0.9 edge weight and BZL_INNER_EDGE_HIGHLIGHT 1.
+	var topHiC float = 0.2 * topMask * qb(smoothstep(0.25, 0.0, abs(tctr.x)), 0.5, 0.5)
+	var botHiC float = 0.3 * bottomMask * qb(smoothstep(0.25, 0.0, abs(tctr.x)), 0.5, 0.5)
+	var sidesHiC float = 0.2 * sidesMask * qb(smoothstep(0.25, 0.0, abs(tctr.y)), 0.5, 0.5)
+	var edgeTopC float = 0.2 * topMask * qb(smoothstep(0.8, 0.0, abs(tctr.x)), 0.8, 0.0)
+	var edgeBotC float = 0.3 * bottomMask * qb(smoothstep(0.8, 0.0, abs(tctr.x)), 0.8, 0.0)
+	var edgeSidesC float = 0.2 * sidesMask * qb(smoothstep(0.8, 0.0, abs(tctr.y)), 0.8, 0.0)
+	var edgeHiPlate float = 0.9 * edgeMask * (edgeTopC + edgeBotC + edgeSidesC)
+	var combinedHi float = (1.0+2.5*0.3) * (1.0-noiseMask*2.5*0.3) * (topHiC + botHiC + sidesHiC)
+	var bhm float = 0.01 * combinedHi + 0.01 * edgeHiPlate
+
+	// ---- the slab's shape: a real bevel, lit from the upper left ----
+	// The frame is not a flat fill. Its surface rises out of a groove at the
+	// seam and climbs to a plateau, so the normal turns with distance and the
+	// light lays a gradient on it: shadowed top, lit bottom, a sheen down the
+	// side faces, a specular line in the seam, and a diagonal sweep where the
+	// rounded corners rotate the normal.
+	var frameS float = sdfFrameBox(tctr, aspect, radius*0.001)
+	var hE float = 0.0035
+	var hxP float = bevH(sdfFrameBox(tctr+vec2(hE, 0.0), aspect, radius*0.001))
+	var hxM float = bevH(sdfFrameBox(tctr-vec2(hE, 0.0), aspect, radius*0.001))
+	var hyP float = bevH(sdfFrameBox(tctr+vec2(0.0, hE), aspect, radius*0.001))
+	var hyM float = bevH(sdfFrameBox(tctr-vec2(0.0, hE), aspect, radius*0.001))
+	var gx float = -(hxP - hxM)/(2.0*hE)
+	var gy float = -(hyP - hyM)/(2.0*hE)
+	var nlen float = sqrt(gx*gx + gy*gy + 1.0)
+	var nx float = gx/nlen
+	var ny float = gy/nlen
+	var nz float = 1.0/nlen
+
+	// Key light from the upper left, viewer on the z axis; half vector pre-divided.
+	var ndl float = clamp(nx*(-0.40) + ny*(0.50) + nz*(0.77), 0.0, 1.0)
+	var ndh float = clamp(nx*(-0.213) + ny*(0.266) + nz*(0.941), 0.0, 1.0)
+	var spec float = pow(ndh, 40.0)
+	var grazing float = pow(1.0-nz, 2.5)
+	var diffuse float = 0.10 + 0.90*ndl
+
+	// Ambient occlusion and the fall off towards the window edge: the frame's
+	// outer parts sit in their own shadow.
+	var ao float = 1.0 - 0.60*smoothstep(0.02, 0.20, clamp(frameS, 0.0, 1.0))
+	var sheen float = grazing*0.20*ao
+
+	var plate float = albedo*diffuse*ao + spec*(0.12 + 2.4*albedo) + sheen*(0.04 + 1.7*albedo)
+	plate = plate + bhm*0.35
+
+	// The seam between screen and plate: a static specular line shaped by the
+	// glass edge mask and its per-side weights (0.9 edge, 0.6 top, 1.0 bottom,
+	// 0.7 sides). The preset's own version of this line only comes from the
+	// reflection (glass border edge colour), so with the picture dark the seam
+	// would vanish; SEAM is the standing light in that gap.
+	plate = plate + SEAM*edgeHi*outsideTube
+
+	// Cut the plate out at the tube 0.4% wider than the screen: that sliver is
+	// the seam where the plate's specular line shows between screen and bezel.
+	var tubeContracted float = cornerMask((tcur-vec2(0.5, 0.5))*1.004+vec2(0.5, 0.5), aspect, radius, 0.99)
+	var plateTerm vec3 = vec3(clamp(plate, 0.0, 1.0), clamp(plate, 0.0, 1.0), clamp(plate, 0.0, 1.0)) * (1.0 - tubeContracted)
+
 	// The CRT itself, outside the tube's rounded box removed.
 	var crt vec3 = layerSample(pos*1.0001).rgb
 	crt = crt * (1.0 - outsideWider)
 	crt = crt * tubeMask
 	crt = clamp(crt, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
 
-	// HSM_Delinearize(frag, 2.2): this is the chain's last pass.
-	var out vec3 = crt + refl
+	// HSM_Delinearize(frag, 2.2): this is the chain's last pass. Plate and CRT
+	// are both linear, the reflection is added on top of the composite.
+	var out vec3 = plateTerm + crt + refl
+
 	var disp vec3 = pow3c(max(out, vec3(0.0, 0.0, 0.0)), 0.45454545)
 	return vec4(disp, 1.0)
 }

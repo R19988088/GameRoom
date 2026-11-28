@@ -39,6 +39,11 @@ type mbzGlassShaders struct {
 	scr, linear, blur, blur9, comp *shader.Shader
 }
 
+// The standing light in the gap between the screen and the plate. Mega Bezel
+// builds that line out of the reflection, so on a dark picture it has no
+// highlight at all; this keeps a small one there whatever the picture is.
+const mbzSeamGlow = 0.10
+
 func blankBitmap(w, h int) *ui.Bitmap {
 	return ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, w, h)))
 }
@@ -193,7 +198,7 @@ func (a *App) paintGlass(p *ui.Painter, w, h float32) {
 		Images:   [4]*ui.Bitmap{ch.bv.Bitmap()},
 	})
 
-	compU := map[string]any{"AVGLUM": ch.averageLuma(a.gameImg, a.gameFrames)}
+	compU := map[string]any{"AVGLUM": ch.averageLuma(a.gameImg, a.gameFrames), "SEAM": float32(mbzSeamGlow)}
 	for k, v := range geom {
 		compU[k] = v
 	}

@@ -298,7 +298,19 @@ func LayerEffect(pos vec2) vec4 {
 		iii := sampledPic(ccc, isz)
 		iii = iii * iii
 		jjj := REFLECTION * REFLECTION
-		zz = mix(zz, iii*jjj, vec3(clamp(max(hhh.x, hhh.y), 0.0, 1.0)))
+
+		// How far into the glass this point is: one at the picture's rim, one at the
+		// window's edge, and zero outside it. The mirror is the rim's, so it is
+		// brightest right against the rim and dies away towards the window's edge —
+		// measured on each side's own margin, which is what makes the top, the side
+		// and the bottom differ.
+		mx := (0.5*aaa - fff.x)
+		my := (0.5 - fff.y)
+		gx := clamp((eee.x - fff.x) / max(mx, 1e-4), 0.0, 1.0)
+		gy := clamp((eee.y - fff.y) / max(my, 1e-4), 0.0, 1.0)
+		fade := 1.0 - clamp(max(gx, gy), 0.0, 1.0)
+		fade = fade * fade
+		zz = mix(zz, iii*jjj, vec3(clamp(max(hhh.x, hhh.y), 0.0, 1.0) * fade))
 	}
 
 	kkk := CORNER * 0.1

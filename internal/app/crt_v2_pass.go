@@ -316,7 +316,29 @@ func LayerEffect(pos vec2) vec4 {
 	lll := fff - vec2(kkk, kkk)
 	if eee.x > lll.x && eee.y > lll.y {
 		mmm := kkk + E_OFFSET*0.01
-		nnn := sqrt(dot(eee-lll, eee-lll)) - mmm
+		eeeD := sqrt(dot(eee-lll, eee-lll))
+		nnn := eeeD - mmm
+		// The corner itself: farthest from the picture's rim at the notch's own
+		// point, nothing left of it at the notch's edge. Glass in a corner is the
+		// one place light does not come back to, so it goes dark by B_CORNER.
+		deep := clamp(1.0 - eeeD/mmm, 0.0, 1.0)
+		zz = zz * (1.0 - clamp(B_CORNER, 0.0, 1.0)*0.92*deep*deep)
+
+		// The seam: a band one E_OFFSET wide on the ring itself, carrying the
+		// corner's own mirror at grazing incidence. It is drawn on both sides of the
+		// ring, so the fold reads as a line of light whether the crease falls on the
+		// picture or in the glass.
+		seamW := clamp(1.0 - abs(nnn)/(E_OFFSET*0.01*1.5), 0.0, 1.0)
+		seamW = seamW * seamW
+		if seamW > 0.0 {
+			cq := eee * 0.95
+			cq.x = cq.x / aaa
+			cq = cq * ddd
+			cq = cq + vec2(0.5, 0.5)
+			cqm := sampledPic(cq, isz)
+			zz = mix(zz, cqm*cqm, vec3(seamW))
+		}
+
 		if nnn > 0.0 {
 			ooo := vec2(mmm*5.0, mmm*5.0) * (1.0 - B_CORNER)
 			ppp := lll - eeR(ooo, FILLET_D)
@@ -344,9 +366,11 @@ func LayerEffect(pos vec2) vec4 {
 				iii2 = iii2 * (1.0 + pow(rrr.x*rrr.y, 2.0))
 				iii2 = iii2 * iii2
 
-				aaaa := clamp(nnn*mix(sz.x*PIC_SCALE_X, sz.y*PIC_SCALE_Y, 0.5), 0.0, 1.0)
+				aaaa := clamp(1.0 - abs(nnn)/(E_OFFSET*0.01*1.5), 0.0, 1.0)
+			aaaa = aaaa * aaaa
 
-				iii2 = iii2 * REFLECTION * REFLECTION
+				// the crease turns the glass, so it mirrors at grazing incidence: the
+				// full reflection, not the flat face's REFLECTION²
 
 				zz = mix(zz, iii2, vec3(aaaa))
 			}

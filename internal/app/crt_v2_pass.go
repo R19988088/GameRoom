@@ -70,7 +70,7 @@ func caNTSC(c vec3) vec3 {
 // caMask is color-adjust's corner: a rounded rectangle of radius CORNER*0.1 of the
 // picture's height, cut out of the picture's own frame with a pixel of falloff.
 func caMask(p vec2, isz vec2) float {
-	rr := CORNER * 0.1 * isz.y
+	rr := CORNER * 0.25 * isz.y
 	if rr <= 0.5 {
 		return 1.0
 	}
@@ -379,7 +379,7 @@ func LayerEffect(pos vec2) vec4 {
 		zz = mix(zz, iii*jjj, vec3(fade))
 	}
 
-	kkk := CORNER * 0.1
+	kkk := CORNER * 0.25
 	lll := fff - vec2(kkk, kkk)
 	// The corners sit in the same shade the faces do: the light comes from above,
 	// so the two lower corners are the darker pair.
@@ -393,7 +393,7 @@ func LayerEffect(pos vec2) vec4 {
 	zz = zz * (1.0 - clamp(B_CORNER, 0.0, 1.0)*0.95*wedge*dirShade)
 
 	if eee.x > lll.x && eee.y > lll.y {
-		mmm := kkk + E_OFFSET*0.01
+		mmm := kkk
 		eeeD := sqrt(dot(eee-lll, eee-lll))
 		nnn := eeeD - mmm
 
@@ -401,7 +401,7 @@ func LayerEffect(pos vec2) vec4 {
 		// own mirror at grazing incidence — the full reflection, not the flat face's
 		// REFLECTION². Its width is half the corner radius, so it reads as a line of
 		// light and not as a hairline.
-		seamW := clamp(1.0 - abs(nnn)/(kkk*0.55), 0.0, 1.0)
+		seamW := clamp(1.0 - abs(nnn)/(kkk*0.35), 0.0, 1.0)
 		seamW = seamW * seamW
 		// Along the arc the fold is deepest at its middle, where the surface is turned
 		// hardest, and thins to the two ends that meet the flat sides.
@@ -459,6 +459,7 @@ func LayerEffect(pos vec2) vec4 {
 	return vec4(pow(zz, vec3(1.0/2.2)), 1.0)
 }
 `
+
 
 
 

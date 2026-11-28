@@ -281,8 +281,7 @@ func LayerEffect(pos vec2) vec4 {
 	fff.y = fff.y * (1.0 + CPOY*0.01)
 	ggg := fff + vec2(E_OFFSET*0.01, E_OFFSET*0.01)
 
-	if ccc.x > ggg.x || ccc.y > ggg.y {
-		hhh := (ccc - ggg) * vec2(PIC_SCALE_X, PIC_SCALE_Y) * sz
+	if ccc.x > fff.x || ccc.y > fff.y {
 
 		if ccc.x > ggg.x {
 			ccc.x = aaF(ccc.x, ggg.x, -1.5)
@@ -310,7 +309,7 @@ func LayerEffect(pos vec2) vec4 {
 		gy := clamp((eee.y - fff.y) / max(my, 1e-4), 0.0, 1.0)
 		fade := 1.0 - clamp(max(gx, gy), 0.0, 1.0)
 		fade = fade * fade
-		zz = mix(zz, iii*jjj, vec3(clamp(max(hhh.x, hhh.y), 0.0, 1.0) * fade))
+		zz = mix(zz, iii*jjj, vec3(fade))
 	}
 
 	kkk := CORNER * 0.1

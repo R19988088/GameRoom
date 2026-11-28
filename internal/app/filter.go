@@ -39,6 +39,9 @@ func defaultCRT() crtParams {
 		"MASK_INTENSITY": 0.9, "MASK_TYPE": 0, "ss": 0.5,
 		"DIFFUSION": 0.05, "DIFF_OVEREXP": 0, "REFLECTION": 0.25, "REFLECTION_SWITCH": 1,
 		"E_OFFSET": 1.8, "REFLECT_GAP": 0.02,
+		// PP-reflex v2's own four: the fillet the corner crease is bent on, and the
+		// picture's scale inside the glass.
+		"B_CORNER": 0.5, "FILLET_D": -0.1, "PIC_SCALE_X": 1, "PIC_SCALE_Y": 1,
 		"LINE_PITCH_COEF": 1, "LINE_THICKNESS": 0.95, "LINE_OPACITY": 0.95,
 		"PIC_SIZE": 0.5, "INT_TOL": 0.05, "INT_SCALE": 0, "GAMMA": 2.2, "PAD_Y": 0,
 	}
@@ -225,6 +228,16 @@ func (a *App) crtEffect(w, h float32) (shader.Effect, bool) {
 	for _, k := range knobs {
 		u[uniformName(k.key)] = float64(a.value(k.key))
 	}
+	// PP-reflex v2: the same pass, with its own corner block instead of the port's
+	// radial mirror. The switch rides the preset, so both blocks stay in the shader.
+	u["V2"] = float64(0)
+	if a.cfg.FilterPreset == "phos2" {
+		u["V2"] = float64(1)
+	}
+	u["B_CORNER"] = float64(a.value("B_CORNER"))
+	u["FILLET_D"] = float64(a.value("FILLET_D"))
+	u["PIC_SCALE_X"] = float64(a.value("PIC_SCALE_X"))
+	u["PIC_SCALE_Y"] = float64(a.value("PIC_SCALE_Y"))
 	// The shape the picture is drawn at, which the glass fits the frame into: a
 	// 384×224 CPS board is 4:3, not its pixels' own shape.
 	aspect := a.pictureRatio()
@@ -286,6 +299,15 @@ var E_OFFSET float
 var REFLECT_GAP float
 var REFLECTION_SWITCH float
 var GAME_ASPECT float
+
+// PP-reflex v2's corner, as that pass writes it: V2 picks its block, B_CORNER is
+// how far out the fillet's eye sits, FILLET_D which way it is turned, and the two
+// picture scales are the ones the reflection is read through.
+var V2 float
+var B_CORNER float
+var FILLET_D float
+var PIC_SCALE_X float
+var PIC_SCALE_Y float
 
 // warp is the tube's glass, taken on coordinates centred on the picture, so the
 // picture bends around its own middle and stays centred.
@@ -533,6 +555,65 @@ func mirrorBlur(p vec2, isz vec2, r float) vec3 {
 	return gk(p, isz, r*0.85, st)
 }
 
+// aaM is PP-reflex v2's aa(): x mirrored about t with slope s. The flat side
+// uses -1.5 and the corner its own slope per axis.
+func aaM(x float, t float, s float) float {
+	return (x-t)*s + t
+}
+
+// blend3 and lerp are mix() written out, so the blend is the same on both sides
+// of the reflection instead of depending on which mix() the dialect takes.
+func blend3(a vec3, b vec3, t float) vec3 {
+	return a*(1.0-t) + b*t
+}
+
+func lerp(a float, b float, t float) float {
+	return a*(1.0-t) + b*t
+}
+
+// rot2 is v2's ee(): v turned by t quarter turns.
+func rot2v(v vec2, t float) vec2 {
+	th := t * 1.5707963267948966
+	cs := cos(th)
+	sn := sin(th)
+	return vec2(v.x*cs-v.y*sn, v.x*sn+v.y*cs)
+}
+
+// vlen is the length of a vec2 in the shader's own arithmetic.
+func vlen(v vec2) float {
+	return sqrt(dot(v, v))
+}
+
+// hitArc is v2's bb(): where the segment A→B crosses the circle at O of radius R,
+// in the quadrant O sits on, or zero when it misses. The difference from a plain
+// radial mirror is that this point is where the crease's fillet actually is, and
+// every corner reflection is measured from it.
+func hitArc(A vec2, B vec2, O vec2, R float) vec2 {
+	D := B - A
+	C := A - O
+	a1 := dot(D, D)
+	bb := 2.0 * dot(C, D)
+	cc2 := dot(C, C) - R*R
+	disc := bb*bb - 4.0*a1*cc2
+	if disc < 0.0 {
+		return vec2(0.0, 0.0)
+	}
+	dd := sqrt(disc)
+	t1 := (-bb + dd) / (2.0 * a1)
+	P1 := A + D*t1
+	V1 := P1 - O
+	if t1 >= 0.0 && t1 <= 1.0 && P1.x >= O.x && P1.y >= O.y && abs(vlen(V1)-R) < 0.0001 {
+		return P1
+	}
+	t2 := (-bb - dd) / (2.0 * a1)
+	P2 := A + D*t2
+	V2v := P2 - O
+	if t2 >= 0.0 && t2 <= 1.0 && P2.x >= O.x && P2.y >= O.y && abs(vlen(V2v)-R) < 0.0001 {
+		return P2
+	}
+	return vec2(0.0, 0.0)
+}
+
 func LayerEffect(pos vec2) vec4 {
 	size := rectSize()
 	ps := pixelScale()
@@ -656,6 +737,80 @@ func LayerEffect(pos vec2) vec4 {
 	}
 
 	if d > 0.0 {
+		if V2 > 0.5 {
+			// PP-reflex, transcribed. One unit is the picture's own height, so the
+			// picture's half width is aaa*0.5 and both axes read the same. zz is the
+			// picture under the glass, black outside this pass' frame.
+			aaa := pw / ph
+			sg := vec2(1.0, 1.0)
+			if c.x < 0.0 {
+				sg.x = -1.0
+			}
+			if c.y < 0.0 {
+				sg.y = -1.0
+			}
+			ccc := vec2(qx/ph, qy/ph)
+			eee := ccc
+			fff := vec2(ex/ph, 0.5)
+			ggg := fff + vec2(E_OFFSET*0.01, E_OFFSET*0.01)
+			zz := vec3(0.0, 0.0, 0.0)
+			if ccc.x > ggg.x || ccc.y > ggg.y {
+				hhh := (ccc - ggg) * vec2(PIC_SCALE_X, PIC_SCALE_Y) * vec2(size.x, size.y)
+				if ccc.x > ggg.x {
+					ccc.x = aaM(ccc.x, ggg.x, -1.5)
+				}
+				if ccc.y > ggg.y {
+					ccc.y = aaM(ccc.y, ggg.y, -1.5)
+				}
+				ccc.x = ccc.x / aaa
+				ccc = ccc * 0.95
+				ccc = ccc * sg
+				ccc = ccc + vec2(0.5, 0.5)
+				iii := sampled(ccc*isz, isz)
+				iii = iii * iii
+				zz = blend3(zz, iii*(REFLECTION*REFLECTION), clamp(max(hhh.x, hhh.y), 0.0, 1.0))
+			}
+			kkk := CORNER * 0.1
+			lll := fff - vec2(kkk, kkk)
+			if eee.x > lll.x && eee.y > lll.y {
+				mmm := kkk + E_OFFSET*0.01
+				nnn := vlen(eee-lll) - mmm
+				if nnn > 0.0 {
+					ooo := vec2(mmm*5.0, mmm*5.0) * (1.0 - B_CORNER)
+					ppp := lll - rot2v(ooo, FILLET_D)
+					qqq := hitArc(eee, ppp, lll, mmm)
+					if qqq.x > 0.0 {
+						// The crease: the fragment is folded about the point the fillet
+						// puts it on, by a slope that differs per axis, which is what
+						// streaks the corner instead of copying the frame round.
+						rrr := (qqq - lll) / mmm
+						sss := qqq - ppp
+						ttt := (rrr - vec2(0.5, 0.5)) * -2.0
+						ttt = ttt * (vlen(sss) / vlen(sss*ttt))
+						ttt = ttt * (vec2(1.0, 1.0) + rrr*0.5)
+						eee.x = aaM(eee.x, qqq.x, ttt.x)
+						eee.y = aaM(eee.y, qqq.y, ttt.y)
+						if abs(eee.x) > ggg.x {
+							eee.x = aaM(eee.x, ggg.x, -1.5)
+						}
+						if abs(eee.y) > ggg.y {
+							eee.y = aaM(eee.y, ggg.y, -1.5)
+						}
+						eee = eee * 0.95
+						eee.x = eee.x / aaa
+						eee = eee * sg
+						eee = eee + vec2(0.5, 0.5)
+						iii := sampled(eee*isz, isz)
+						iii = iii * (1.0 + pow(rrr.x*rrr.y, 2.0))
+						iii = iii * iii
+						aaaa := clamp(nnn*lerp(size.x*PIC_SCALE_X, size.y*PIC_SCALE_Y, 0.5), 0.0, 1.0)
+						iii = iii * (REFLECTION * REFLECTION)
+						zz = blend3(zz, iii, aaaa)
+					}
+				}
+			}
+			return vec4(pow(clamp(zz, vec3(0.0), vec3(1.0)), vec3(1.0/GAMMA)), 1.0)
+		}
 		rn := -1.0
 		if corner {
 			rn = sqrt((qx-ccx)*(qx-ccx)+(qy-ccy)*(qy-ccy)) - mmm
@@ -1009,8 +1164,9 @@ func (a *App) filterPanel(c *ui.Context, t *ui.Theme) {
 			ui.Row(c).Height(filterSwitchH).AlignItems(ui.Center).Gap(8).Children(func() {
 				ui.Text(c, "滤镜").FontSize(11).FontWeight(600).
 					TextColor(t.Text.Alpha(0.9)).SingleLine()
-				a.presetChip(c, t, "脑浆油条", "phos")
-				a.presetChip(c, t, "Mega Bezel", "mbz")
+				a.presetChip(c, t, "脑浆油条", "phos", 68)
+				a.presetChip(c, t, "脑浆v2", "phos2", 56)
+				a.presetChip(c, t, "Mega Bezel", "mbz", 76)
 				ui.Box(c).Grow(1)
 				a.filterSwitch(c, t, on)
 			})
@@ -1116,19 +1272,23 @@ func (a *App) tuneAction(f func() error) {
 }
 
 // filterPresetKey is the look the panel is on: "mbz" for the Mega Bezel screen,
-// "phos" for 脑浆油条's own.
+// "phos" for 脑浆油条's own, "phos2" for the same pass with PP-reflex v2's own
+// corner block instead of the port's radial one.
 func (a *App) filterPresetKey() string {
 	if a.cfg.FilterPreset == "mbz" {
 		return "mbz"
+	}
+	if a.cfg.FilterPreset == "phos2" {
+		return "phos2"
 	}
 	return "phos"
 }
 
 // presetChip is one of the two plates at the top of the panel: clicking it puts
 // the filter on that look, and the lit one is the look being drawn.
-func (a *App) presetChip(c *ui.Context, t *ui.Theme, label, key string) {
+func (a *App) presetChip(c *ui.Context, t *ui.Theme, label, key string, w float32) {
 	on := a.filterPresetKey() == key
-	b := ui.ButtonBase(c).Width(84).Height(20).Radius(10).Center().
+	b := ui.ButtonBase(c).Width(w).Height(20).Radius(10).Center().
 		Material(glass.Glass{Clarity: 0.78, Tint: ui.Hex("#ffffff10")}).
 		Border(1, ui.Hex("#ffffff24"))
 	if on {

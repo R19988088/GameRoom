@@ -25,6 +25,10 @@ var INT_TOL float
 var INT_SCALE float
 var GAME_ASPECT float
 var GAMMA_INPUT float
+// GLASS = 1 keeps the mirrored picture outside the tube: post-crt-prep's
+// no-reflect branch multiplies the tube's own mask in, and pass 38 needs the
+// band to hold the folded screen for its reflection to have anything to blur.
+var GLASS float
 
 // MBZ__2__ADV-GLASS__GDV.slangp, and the defaults of the parameters it leaves out.
 // Each is the value the .slangp's #define chain ends at, not the raw parameter.
@@ -232,9 +236,11 @@ func LayerEffect(pos vec2) vec4 {
 
 	// HSM_GetCRTShaderCurvedCoord.
 	cs := curvedCoord(sc, 1.0, screenAspect)
-	if outsideSpace(cs) {
-		rat := vec2(tube.x/ss.x, tube.y/ss.y)
-		cs = (cs - vec2(0.5, 0.5)) / rat + vec2(0.5, 0.5)
+	if GLASS < 0.5 {
+		if outsideSpace(cs) {
+			rat := vec2(tube.x/ss.x, tube.y/ss.y)
+			cs = (cs - vec2(0.5, 0.5)) / rat + vec2(0.5, 0.5)
+		}
 	}
 	// HSM_GetCrtShaderFinalCoordExtraVariables with overscan 0 and no bloom.
 	spos := mirrorWrap(cs)
@@ -363,8 +369,15 @@ func LayerEffect(pos vec2) vec4 {
 	// This is post-crt-prep's IS_NO_REFLECT_PRESET branch: the tube's own mask,
 	// with no glass band around it. The band and its blurred mirror are passes
 	// 33-38, which are not in this shader yet.
-	color = color * vig * tdm
-	return vec4(color, tdm)
+	color = color * vig
+	if GLASS < 0.5 {
+		color = color * tdm
+	}
+	alpha := tdm
+	if GLASS > 0.5 {
+		alpha = 1.0
+	}
+	return vec4(color, alpha)
 }
 
 func off2(d vec2) vec2 {

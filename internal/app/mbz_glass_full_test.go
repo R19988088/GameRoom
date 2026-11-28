@@ -67,7 +67,7 @@ func TestMBZGlassChain(t *testing.T) {
 	scrFx := shScr.Effect(shader.Options{
 		Uniforms: map[string]any{
 			"PIC_SIZE": float32(0.5), "PAD_Y": float32(0), "INT_SCALE": float32(0),
-			"INT_TOL": float32(0.05), "GAMMA_INPUT": float32(2.4), "GAME_ASPECT": float32(ar),
+			"INT_TOL": float32(0.05), "GAMMA_INPUT": float32(2.4), "GAME_ASPECT": float32(ar), "GLASS": float32(1),
 		},
 		Images:          [4]*ui.Bitmap{bmp},
 		MaxSampleOffset: ui.Point{X: 1, Y: 1},

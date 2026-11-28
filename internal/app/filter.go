@@ -282,6 +282,10 @@ func (a *App) crtEffect(w, h float32) (shader.Effect, bool) {
 			u["VPZ"] = u["VPW"]
 		}
 		u["GAME_ASPECT"] = float64(a.pictureRatio())
+		// color-adjust, the pass before the phosphor lines: black level and exposure.
+		u["BLK"] = float64(a.value("BLK"))
+		u["EXPOSURE"] = float64(a.value("EXPOSURE"))
+		u["NTSCINTENSITY"] = float64(a.value("NTSCintensity"))
 		// The picture's box in the window, centred, as fractions: PIC_SIZE trims it
 		// and PAD_Y holds it off the glass's top and bottom, the same recipe the
 		// single pass below uses, so both presets put the picture in the same place.
@@ -1595,3 +1599,4 @@ func round1(v float64) float32 {
 func (a *App) saveTune() { a.saveConfig() }
 
 func fmt1(v float32) string { return strconv.FormatFloat(float64(v), 'f', 1, 32) }
+

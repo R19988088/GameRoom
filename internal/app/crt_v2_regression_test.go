@@ -97,7 +97,7 @@ func TestCRTV2Regression(t *testing.T) {
 		{"bottom glass middle", lum(w/2, (y1+h)/2), 74, 10},
 		{"left far edge", lum(6, h/2), 60, 20},
 		{"top far edge", lum(w/2, 6), 86, 12},
-		{"picture body", lum(w/2, h/2), 120, 8},
+		{"picture body", lum(w/2, h/2), 137, 8},
 	}
 	bad := 0
 	for _, r := range rows {
@@ -135,15 +135,24 @@ func TestCRTV2Regression(t *testing.T) {
 		{"bottom-right", 1, 1, 118, 12, 190, 225},
 	}
 	for _, cn := range corners {
-		nx := x0 + 3
-		if cn.sx > 0 {
-			nx = x1 - 3
+		// The corner itself: the darkest pixel on the diagonal from the picture's
+		// corner inwards, which is the cut color-adjust makes and the shade PP puts
+		// over it.
+		dark := 255
+		for d := 0; d <= 14; d++ {
+			px := x0 + d
+			if cn.sx > 0 {
+				px = x1 - d
+			}
+			py := y0 + d
+			if cn.sy > 0 {
+				py = y1 - d
+			}
+			if v := lum(px, py); v >= 0 && v < dark {
+				dark = v
+			}
 		}
-		ny := y0 + 3
-		if cn.sy > 0 {
-			ny = y1 - 3
-		}
-		in := lum(nx, ny)
+		in := dark
 		peak, at := 0, ""
 		for deg := 0.0; deg <= 90; deg += 5 {
 			for r := mmm - 0.008; r <= mmm+0.008; r += 0.001 {
@@ -175,6 +184,7 @@ func TestCRTV2Regression(t *testing.T) {
 		t.Errorf("%d rows are off the pinned table", bad)
 	}
 }
+
 
 
 

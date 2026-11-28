@@ -46,6 +46,53 @@ var VPW float
 var PIC_W float
 var PIC_H float
 
+// color-adjust, the pass the chain runs before the phosphor lines: the black level,
+// the exposure it is pulled back by, and the rounded corners it cuts into the
+// picture itself. PP-reflex then draws its crease along that same cut.
+var BLK float
+var EXPOSURE float
+var NTSCINTENSITY float
+
+// caNTSC is color-adjust's d(): the picture through the wide-gamut matrix and back,
+// which is what its NTSC intensity mixes towards.
+func caNTSC(c vec3) vec3 {
+	e := mat3(
+		0.6068909, 0.1735011, 0.2003480,
+		0.2989164, 0.5865990, 0.1144845,
+		0.0, 0.0660957, 1.1162243)
+	f := mat3(
+		3.2404542, -1.5371385, -0.4985314,
+		-0.9692660, 1.8760108, 0.0415560,
+		0.0556434, -0.2040259, 1.0572252)
+	return pow(clamp(clamp(pow(c, vec3(2.2))*e, vec3(0.0), vec3(1.0))*f, vec3(0.0), vec3(1.0)), vec3(1.0/2.2))
+}
+
+// caMask is color-adjust's corner: a rounded rectangle of radius CORNER*0.1 of the
+// picture's height, cut out of the picture's own frame with a pixel of falloff.
+func caMask(p vec2, isz vec2) float {
+	rr := CORNER * 0.1 * isz.y
+	if rr <= 0.5 {
+		return 1.0
+	}
+	q := abs(p*isz - isz*0.5) - (isz*0.5 - vec2(rr, rr))
+	d := length(max(q, vec2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - rr
+	return clamp(-d + 0.5, 0.0, 1.0)
+}
+
+// caAdjust is that pass' own body up to the corners: black level, exposure, and
+// the corner mask.
+func caAdjust(c vec3, p vec2, isz vec2) vec3 {
+	h := c
+	if NTSCINTENSITY > 0.01 {
+		h = mix(h, caNTSC(h), vec3(NTSCINTENSITY*0.5))
+	}
+	if abs(BLK) > 0.001 {
+		h = (h - vec3(BLK*0.01)) * (100.0/(100.0-BLK))
+	}
+	h = clamp(h*EXPOSURE, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
+	return h * vec3(caMask(p, isz))
+}
+
 // bw4 is PP's b(x): the four weights of its vertical reconstruction filter.
 func bw4(x float) vec4 {
 	x2 := x * x
@@ -75,11 +122,19 @@ func sampled(np vec2, isz vec2) vec3 {
 	return top*(1.0-fy) + bot*fy
 }
 
+// sampledA is the picture as color-adjust leaves it: the black level and exposure
+// applied, its corners cut.
+func sampledA(np vec2, isz vec2) vec3 {
+	p := clamp(np/isz, vec2(0.0, 0.0), vec2(1.0, 1.0))
+	return caAdjust(sampled(np, isz), p, isz)
+}
+
 // sampledPic reads the picture at a window uv, which the reflections work in.
 func sampledPic(uv vec2, isz vec2) vec3 {
 	oW := (1.0 - PIC_W) * 0.5
 	oH := (1.0 - PIC_H) * 0.5
-	return sampled((uv - vec2(oW, oH)) / vec2(PIC_W, PIC_H) * isz, isz)
+	p := clamp((uv - vec2(oW, oH)) / vec2(PIC_W, PIC_H), vec2(0.0, 0.0), vec2(1.0, 1.0))
+	return caAdjust(sampled(p*isz, isz), p, isz)
 }
 
 // beamPP is PP's c(): the picture read between the core's lines, mixed as that
@@ -92,8 +147,8 @@ func beamPP(d vec2, isz vec2) vec3 {
 	cc := vec2(d.y-0.5, d.y+1.5)
 	s := vec2(f.x+f.y, f.z+f.w)
 	g := cc + vec2(f.y, f.w)/s
-	h := sampled(vec2(d.x, g.x), isz)
-	j := sampled(vec2(d.x, g.y), isz)
+	h := sampledA(vec2(d.x, g.x), isz)
+	j := sampledA(vec2(d.x, g.y), isz)
 	sy := s.x / (s.x + s.y)
 	return mix(j, h, vec3(sy))
 }

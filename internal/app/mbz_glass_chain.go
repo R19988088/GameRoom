@@ -124,11 +124,11 @@ func (ch *mbzGlassChain) averageLuma(img *image.RGBA, frames int) float32 {
 }
 
 // paintGlass draws the whole glass: the six canvases, in order, then pass 38
-// over the window's own pixels. It reports whether it drew; a chain that cannot
-// compile leaves the single pass to draw the tube.
-func (a *App) paintGlass(p *ui.Painter, w, h float32) bool {
+// over the window's own pixels. The caller decides by glassReady whether the
+// chain runs at all; a chain that cannot compile never gets here.
+func (a *App) paintGlass(p *ui.Painter, w, h float32) {
 	if a.gameBmp == nil {
-		return false
+		return
 	}
 	s := p.Scale()
 	if s <= 0 {
@@ -137,12 +137,12 @@ func (a *App) paintGlass(p *ui.Painter, w, h float32) bool {
 	pw := int(float32(w)*s + 0.5)
 	ph := int(float32(h)*s + 0.5)
 	if pw < 4 || ph < 4 {
-		return false
+		return
 	}
 	sh := a.glassShaders()
 	if sh == nil {
 		a.mbzGlassFail = true
-		return false
+		return
 	}
 	ch := a.glassChain(pw, ph)
 
@@ -221,10 +221,10 @@ func (a *App) paintGlass(p *ui.Painter, w, h float32) bool {
 		gFx.PaintEffect(cp, ui.Rect{W: 12, H: 12}, ch.blank12, ui.Point{})
 	})
 	compFx.PaintEffect(p, ui.Rect{W: w, H: h}, ch.crt.Bitmap(), ui.Point{})
-	return true
 }
 
 // glassReady is whether the chain, rather than the single pass, should run.
 func (a *App) glassReady() bool {
 	return !a.mbzGlassFail && a.cfg.FilterPreset == "mbz" && a.cfg.FilterLevel != "off" && a.gameBmp != nil
 }
+

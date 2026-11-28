@@ -196,6 +196,11 @@ func LayerEffect(pos vec2) vec4 {
 	}
 	// HSM_GetCrtShaderFinalCoordExtraVariables with overscan 0 and no bloom.
 	spos := mirrorWrap(cs)
+	// The pass reads the picture, and the picture's rows run down the bitmap
+	// while spos runs up the viewport as MBZ's vTexCoord does. Fold that here so
+	// every tap below is in the bitmap's own space and the scanline phase follows
+	// the rows it lights.
+	spos = vec2(spos.x, 1.0-spos.y)
 
 	// The CRT pass's texel taps, with TATE 0 and hsm_intres 1.
 	ps2 := vec2(1.0/isz.x, 1.0/isz.y)
@@ -325,11 +330,9 @@ func LayerEffect(pos vec2) vec4 {
 	if GLASS < 0.5 {
 		color = color * tdm
 	}
-	alpha := tdm
-	if GLASS > 0.5 {
-		alpha = 1.0
-	}
-	return vec4(color, alpha)
+	// Opaque: an effect draws over its own content, so a transparent band would
+	// let the unmasked picture show through it.
+	return vec4(color, 1.0)
 }
 
 func off2(d vec2) vec2 {

@@ -121,15 +121,14 @@ func (a *App) gamePicture(c *ui.Context, w, h float32) {
 	// the bezel reflects the picture out to the window's own edges, in the same
 	// page as the game. The chain runs as pass 30/32 → 33 → 34 → 35 → 36 → 37
 	// → 38 over six canvases; if it cannot compile the single pass draws the
-	// tube alone, centred on the platform's picture shape.
-	if a.glassReady() {
-		var drew bool
+	// tube alone, centred on the platform's picture shape. The choice is made
+	// here, before the page is built: a painter's draw runs at paint time, so its
+	// outcome cannot decide what this frame contains.
+	if a.glassReady() && a.glassShaders() != nil {
 		ui.Box(c).Absolute().Left(0).Top(0).Width(w).Height(h).Draw(func(p *ui.Painter, r ui.Rect) {
-			drew = a.paintGlass(p, w, h)
+			a.paintGlass(p, w, h)
 		})
-		if drew {
-			return
-		}
+		return
 	}
 	fx, ok := a.crtEffect(w, h)
 	px, py, pw, ph := float32(0), float32(0), w, h

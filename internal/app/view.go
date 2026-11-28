@@ -130,6 +130,15 @@ func (a *App) gamePicture(c *ui.Context, w, h float32) {
 		})
 		return
 	}
+	if a.phosV2Ready() {
+		// 脑浆油条v2 is its preset's five passes, so it needs canvases of its own
+		// between them: the picture at the core's size, the lines at the window's,
+		// the diffusion pair at 320×240, and PP-reflex over the window at the end.
+		ui.Box(c).Absolute().Left(0).Top(0).Width(w).Height(h).Draw(func(p *ui.Painter, r ui.Rect) {
+			a.paintPhosV2(p, w, h)
+		})
+		return
+	}
 	fx, ok := a.crtEffect(w, h)
 	px, py, pw, ph := float32(0), float32(0), w, h
 	if !ok {

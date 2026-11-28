@@ -180,6 +180,11 @@ type App struct {
 	crt          crtParams
 	fxShader     *shader.Shader
 	fxV2Shader   *shader.Shader
+
+	// The five-pass chain 脑浆油条 v2 runs on, and the canvases it draws through.
+	v2ChainShaders *crtV2Shaders
+	v2Chain        *crtV2Chain
+	v2ChainFail    bool
 	mbzShader    *shader.Shader
 	// The glass chain's compiled passes and its canvases: 30/32, 33, 34, 35,
 	// 36, 37, then 38 over the window. mbzGlassFail takes the app back to the

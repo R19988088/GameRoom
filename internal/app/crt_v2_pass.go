@@ -330,6 +330,12 @@ func LayerEffect(pos vec2) vec4 {
 		// picture or in the glass.
 		seamW := clamp(1.0 - abs(nnn)/(E_OFFSET*0.01*1.5), 0.0, 1.0)
 		seamW = seamW * seamW
+		// Along the arc the fold is deepest at its middle, where the surface is turned
+		// hardest, and thins to the two ends that meet the flat sides: dir.x*dir.y is
+		// zero at those ends and one at the diagonal.
+		dirx := (eee.x - lll.x) / max(eeeD, 1e-4)
+		diry := (eee.y - lll.y) / max(eeeD, 1e-4)
+		seamW = seamW * clamp(8.0*dirx*diry, 0.0, 1.0)
 		if seamW > 0.0 {
 			cq := eee * 0.95
 			cq.x = cq.x / aaa
@@ -380,3 +386,4 @@ func LayerEffect(pos vec2) vec4 {
 	return vec4(pow(zz, vec3(1.0/2.2)), 1.0)
 }
 `
+

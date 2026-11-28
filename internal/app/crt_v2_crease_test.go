@@ -83,7 +83,6 @@ func TestCRTV2CreaseArc(t *testing.T) {
 		sy   float64
 	}
 	corners := []corner{{"top-left", -1, -1}, {"top-right", 1, -1}, {"bottom-left", -1, 1}, {"bottom-right", 1, 1}}
-	worst := 100
 	for _, cn := range corners {
 		ring, out, in := []int{}, []int{}, []int{}
 		for deg := 0.0; deg <= 90; deg += 5 {
@@ -101,18 +100,26 @@ func TestCRTV2CreaseArc(t *testing.T) {
 		t.Logf("%s outside: %v", cn.name, out)
 		t.Logf("%s inside : %v", cn.name, in)
 
-		beats := 0
+		// The seam has to beat the glass outside it everywhere; against the inside it
+		// only has to win where the inside is the corner's dark glass, since the two
+		// ends of the arc sit over the picture itself.
+		beatsOut, beatsIn, notch := 0, 0, 0
 		for i := range ring {
-			if ring[i] > out[i] && ring[i] > in[i] {
-				beats++
+			if ring[i] > out[i] {
+				beatsOut++
+			}
+			if in[i] < 150 {
+				notch++
+				if ring[i] > in[i] {
+					beatsIn++
+				}
 			}
 		}
-		t.Logf("%s: the ring beats both neighbours at %d of %d angles", cn.name, beats, len(ring))
-		if beats < worst {
-			worst = beats
+		t.Logf("%s: the ring beats the glass outside at %d of %d angles, the dark notch at %d of %d",
+			cn.name, beatsOut, len(ring), beatsIn, notch)
+		if beatsOut < 18 || (notch > 0 && beatsIn < notch*4/5) {
+			t.Errorf("%s: the crease is not a seam: %d/%d outside, %d/%d on the notch",
+				cn.name, beatsOut, len(ring), beatsIn, notch)
 		}
-	}
-	if worst < 15 {
-		t.Errorf("a corner's crease is not a seam: the weakest corner beats its neighbours at only %d of 19 angles", worst)
 	}
 }

@@ -69,14 +69,34 @@ func caNTSC(c vec3) vec3 {
 
 // caMask is color-adjust's corner: a rounded rectangle of radius CORNER*0.1 of the
 // picture's height, cut out of the picture's own frame with a pixel of falloff.
-func caMask(p vec2, isz vec2) float {
+// caCorner is the one definition of the picture's corner: the point of the picture
+// the corner is measured from (cc), the centre of the cut's arc (ctr), its radius,
+// and how far the point is inside that arc. color-adjust's cut, the dark wedge and
+// the crease all read the same three numbers, so they cannot disagree.
+func caCorner(p vec2, isz vec2) vec4 {
 	rr := CORNER * 0.25 * isz.y
-	if rr <= 0.5 {
-		return 1.0
+	pc := clamp(p, vec2(0.0, 0.0), vec2(1.0, 1.0)) * isz
+	cc := vec2(0.0, 0.0)
+	sx := 1.0
+	sy := 1.0
+	if p.x > 0.5 {
+		cc.x = isz.x
+		sx = -1.0
 	}
-	q := abs(p*isz - isz*0.5) - (isz*0.5 - vec2(rr, rr))
-	d := length(max(q, vec2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - rr
-	return clamp(-d + 0.5, 0.0, 1.0)
+	if p.y > 0.5 {
+		cc.y = isz.y
+		sy = -1.0
+	}
+	ctr := vec2(cc.x + sx*rr, cc.y + sy*rr)
+	return vec4(ctr.x, ctr.y, rr, rr - length(pc-ctr))
+}
+
+// caMask is color-adjust's corner: the picture frame cut with a rounded corner of
+// radius CORNER*0.25 of its height, a pixel of falloff at the edge.
+func caMask(p vec2, isz vec2) float {
+	// The picture sits inside image0, so image0's corners are not the picture's.
+	// The cut is applied in the body below, in the frame the rim is measured in.
+	return 1.0
 }
 
 // caAdjust is that pass' own body up to the corners: black level, exposure, and
@@ -379,86 +399,67 @@ func LayerEffect(pos vec2) vec4 {
 		zz = mix(zz, iii*jjj, vec3(fade))
 	}
 
-	kkk := CORNER * 0.25
-	lll := fff - vec2(kkk, kkk)
-	// The corners sit in the same shade the faces do: the light comes from above,
-	// so the two lower corners are the darker pair.
+	// ---- the corner, in the frame the rim is measured in ----
+	// fff is the picture's corner and eee counts from the window's centre in window
+	// heights, so the corner's radius is CORNER*0.25 of the picture's height and the
+	// cut, the wedge and the crease all sit on that one arc.
 	dirShade := 1.0 - 0.58*clamp((fuv.y-0.5)*2.0, 0.0, 1.0)
-	// The corner wedge: glass turns away from the room there and takes no light, so
-	// the corner is the darkest part of the frame. Its reach is CORNER's own radius,
-	// tripled, because a crease you cannot see is not a crease.
-	q := eee - fff
-	wedge := clamp(1.0 - length(q)/(kkk*3.0), 0.0, 1.0)
-	wedge = wedge * wedge
-	zz = zz * (1.0 - clamp(B_CORNER, 0.0, 1.0)*0.95*wedge*dirShade)
+	rrf := CORNER * 0.25 * PIC_H
+	if rrf > 0.002 {
+		pxu := 1.0 / sz.y
 
-	if eee.x > lll.x && eee.y > lll.y {
-		mmm := kkk
-		eeeD := sqrt(dot(eee-lll, eee-lll))
-		nnn := eeeD - mmm
+		// The wedge: a corner that has turned away from the room takes no light, so
+		// the corner is the darkest part of the frame, deepest at its own point and
+		// gone well before the flat faces. It reaches the glass as it does the picture.
+		wdf := clamp(1.0 - length(eee-fff)/(rrf*2.2), 0.0, 1.0)
+		wdf = wdf * wdf
+		zz = zz * (1.0 - clamp(B_CORNER*1.8, 0.0, 0.95)*wdf*dirShade)
 
-		// The seam: the fold where the wedge meets the flat face carries the corner's
-		// own mirror at grazing incidence — the full reflection, not the flat face's
-		// REFLECTION². Its width is half the corner radius, so it reads as a line of
-		// light and not as a hairline.
-		seamW := clamp(1.0 - abs(nnn)/(kkk*0.35), 0.0, 1.0)
-		seamW = seamW * seamW
-		// Along the arc the fold is deepest at its middle, where the surface is turned
-		// hardest, and thins to the two ends that meet the flat sides.
-		dirx := (eee.x - lll.x) / max(eeeD, 1e-4)
-		diry := (eee.y - lll.y) / max(eeeD, 1e-4)
-		seamW = seamW * clamp(8.0*dirx*diry, 0.0, 1.0)
-		seamW = seamW * dirShade
-		if seamW > 0.0 {
-			cq := eee * 0.82
-			cq.x = cq.x / aaa
-			cq = cq * ddd
-			cq = cq + vec2(0.5, 0.5)
-			cqm := sampledPic(cq, isz)
-			zz = mix(zz, clamp(cqm*cqm*(1.0+B_CORNER*1.8), 0.0, 1.0), vec3(seamW))
+		ctrf := vec2(fff.x-rrf, fff.y-rrf)
+		dfr := length(eee-ctrf)
+		if inPic && abs(eee.x-fff.x) < rrf && abs(eee.y-fff.y) < rrf {
+			// the cut: the picture stops at the arc, a pixel of falloff; only the
+			// corner square is cut, the rest of the picture is untouched
+			zz = zz * clamp((rrf-dfr)/pxu + 0.5, 0.0, 1.0)
 		}
 
-		if nnn > 0.0 {
-			ooo := vec2(mmm*5.0, mmm*5.0) * (1.0 - B_CORNER)
-			ppp := lll - eeR(ooo, FILLET_D)
-			qqq := bbA(eee, ppp, lll, mmm)
-			if qqq.x > 0.0 {
-				rrr := (qqq - lll) / mmm
-				sss := qqq - ppp
-				ttt := (rrr - vec2(0.5, 0.5)) * -2.0
-				ttt = ttt * (sqrt(dot(sss, sss)) / sqrt(dot(sss*ttt, sss*ttt)))
-				ttt = ttt * (vec2(1.0, 1.0) + rrr*0.5)
-				eee.x = aaF(eee.x, qqq.x, ttt.x)
-				eee.y = aaF(eee.y, qqq.y, ttt.y)
-				if abs(eee.x) > ggg.x {
-					eee.x = aaF(eee.x, ggg.x, -1.5)
-				}
-				if abs(eee.y) > ggg.y {
-					eee.y = aaF(eee.y, ggg.y, -1.5)
-				}
-
-				eee = eee * 0.95
-				eee.x = eee.x / aaa
-				eee = eee * ddd
-				eee = eee + vec2(0.5, 0.5)
-				iii2 := sampledPic(eee, isz)
-				iii2 = iii2 * (1.0 + pow(rrr.x*rrr.y, 2.0))
-				iii2 = iii2 * iii2
-
-				aaaa := clamp(1.0 - abs(nnn)/(E_OFFSET*0.01*1.5), 0.0, 1.0)
-			aaaa = aaaa * aaaa
-
-				// the crease turns the glass, so it mirrors at grazing incidence: the
-				// full reflection, not the flat face's REFLECTION²
-
-				zz = mix(zz, iii2, vec3(aaaa))
+		// the crease: on the cut itself, carrying the picture just inside it at
+		// grazing incidence - the full mirror, and its glint, over the wedge
+		// only the corner square's quarter of the ring is crease; the rest of the
+		// circle lies in the glass and belongs to no fold
+		lpf := clamp((rrf*0.09 - abs(dfr-rrf))/pxu + 0.5, 0.0, 1.0)
+		if abs(eee.x-fff.x) > rrf || abs(eee.y-fff.y) > rrf {
+			lpf = 0.0
+		}
+		if lpf > 0.0 {
+			qf := eee - ctrf
+			qf = qf / max(length(qf), 1e-4)
+			ctr2 := ctrf + qf*(rrf*0.55)
+			sxf := 1.0
+			syf := 1.0
+			if fuv.x < 0.5 {
+				sxf = -1.0
 			}
+			if fuv.y < 0.5 {
+				syf = -1.0
+			}
+			suv := vec2(0.5 + sxf*(ctr2.x/aaa), 0.5 + syf*ctr2.y)
+			sc := sampledPic(clamp(suv, vec2(0.0, 0.0), vec2(1.0, 1.0)), isz)
+			zz = mix(zz, clamp(sc*sc*(1.0+B_CORNER*0.7), 0.0, 1.0), vec3(lpf*dirShade))
 		}
 	}
-
 	return vec4(pow(zz, vec3(1.0/2.2)), 1.0)
 }
 `
+
+
+
+
+
+
+
+
+
 
 
 

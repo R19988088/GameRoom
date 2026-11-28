@@ -317,6 +317,10 @@ func LayerEffect(pos vec2) vec4 {
 		// edge, which is the one rise the reference has at its outer boundary.
 		fade = fade + 0.10*clamp((g-0.86)/0.08, 0.0, 1.0)
 		fade = fade * clamp((1.0-g)/0.06, 0.0, 1.0)
+		// The frame's faces are not lit alike: the light in the room comes from above,
+		// so the bottom face is in its own shade. The reference's own column has the
+		// top at 96..120 and the bottom at 37..62, a little over two to one.
+		fade = fade * (1.0 - 0.58*clamp((fuv.y-0.5)*2.0, 0.0, 1.0))
 		zz = mix(zz, iii*jjj, vec3(fade))
 	}
 

@@ -2,7 +2,11 @@
 
 package core
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 // TestJoypadAnswersItsOwnPort: two players can hold the same button id at the
 // same time; each port reads only its own mask.
@@ -63,5 +67,23 @@ func TestASharedKeyReachesBothPorts(t *testing.T) {
 	}
 	if !held[1][112] {
 		t.Errorf("player two did not read the shared key: %v", held[1])
+	}
+}
+
+// TestFindOptionsByKeysMatchesDashPrefix: RetroArch's FBNeo option file spells
+// its keys "fbneo-allow-patched-romsets", not "fbneo_..."; the folder is named
+// "FinalBurn Neo", so the keys are the only thing that can identify it.
+func TestFindOptionsByKeysMatchesDashPrefix(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "config", "FinalBurn Neo")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	opt := filepath.Join(dir, "FinalBurn Neo.opt")
+	if err := os.WriteFile(opt, []byte("fbneo-allow-patched-romsets = \"enabled\"\nfbneo-resolution = \"640x480\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := findOptionsByKeys(root, "fbneo"); len(got) == 0 {
+		t.Fatal("the dash-prefixed option file was not found")
 	}
 }

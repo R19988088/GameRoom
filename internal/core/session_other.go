@@ -2,7 +2,10 @@
 
 package core
 
-import "errors"
+import (
+	"errors"
+	"image"
+)
 
 // ErrUnsupported is what a build off Windows answers: the cores this launcher
 // runs are Windows libraries.
@@ -31,6 +34,9 @@ func (s *Session) SetPad(pads map[int]bool) {}
 
 // Frame is never a picture.
 func (s *Session) Frame() any { return nil }
+
+// Snapshot is never a picture either.
+func (s *Session) Snapshot() *image.RGBA { return nil }
 
 // OnFrame does nothing.
 func (s *Session) OnFrame(f func()) {}

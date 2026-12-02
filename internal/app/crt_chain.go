@@ -277,6 +277,9 @@ func (a *App) paintPhosV2(p *ui.Painter, w, h float32) {
 	// --- pass 4: PP-reflex, over the window, from pass 1 and pass 3 ------------
 	ppU := map[string]any{}
 	for _, k := range knobs {
+		if k.key == interpKey {
+			continue
+		}
 		ppU[uniformName(k.key)] = float64(a.value(k.key))
 	}
 	ppU["B_CORNER"] = float64(a.value("B_CORNER"))

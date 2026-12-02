@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -58,15 +59,21 @@ func TestCoverQueueWaitsItsTurn(t *testing.T) {
 			if !busy || timeout > 2000 {
 				break
 			}
+			// Yield so the decoder can take the lock between the test's rounds:
+			// a tight spin here starves the very goroutine it is waiting for.
+			time.Sleep(200 * time.Microsecond)
 			timeout++
 		}
 	}
 	for _, p := range paths {
 		a.imgMu.Lock()
 		b := a.covers[p]
+		pending := a.pending[p]
+		jobs := len(a.jobs)
+		loading := a.loading
 		a.imgMu.Unlock()
 		if b == nil {
-			t.Fatalf("%s never decoded", filepath.Base(p))
+			t.Fatalf("%s never decoded (pending=%v jobs=%d loading=%v)", filepath.Base(p), pending, jobs, loading)
 		}
 	}
 }

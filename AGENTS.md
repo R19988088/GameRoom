@@ -67,6 +67,46 @@ go build -ldflags "-s -w -H windowsgui" -o "E:\game\Sim ui_D\exe\GameRoom.exe" .
 导入完成后 `simuiRoot` 可以留空，不再读它（封面已复制进 `数据/covers/`）。
 `crtShader` 是默认的 CRT 滤镜（脑浆油条 PhosphorLine 的 `202603` 预设），留空则不套滤镜。
 
+## 核心生命周期（2026-11-30 更新，切游戏闪退）
+
+**不是 FBNeo 的核心：一个进程里一个核心只 `retro_init` 一次。** 切游戏只做
+`retro_unload_game` + `retro_load_game`，**不调 `retro_deinit`**，和 RetroArch 自己的做法一致
+（`internal/core/session_windows.go` 的 `coreLib` / `ensureInited`）。
+
+**FBNeo 这一族（fbneo / fbneo_plus / fbalpha）：每局一份私有 DLL。**
+2026-11-30 实测，新 fbneo（67MB，支持 vsav2arj 的那版）在同一个 DLL 里连开第二款：
+`retro_load_game` 成功，紧跟的 `retro_set_controller_port_device` 里 `0xc0000005`
+（模块内 `fbneo+0x284030` / `+0x2855d7`）。新核心此时会刷新控制器表，而上一局的
+`GameInp` 已经释放；旧核心能忍，新核心不能——所以 11-29「只 init 一次」的修复在换核后失效。
+现在 `ephemeralCoreLib` 在 Start 时给这一局做一个**同目录硬链接副本**
+（`cores\.session-<pid>-<n>-<核心>.dll`，同卷瞬间完成，不复制 67MB），LoadLibrary 这份副本：
+每局都是「第一局」的干净静态状态，`setPort` 不再踩悬空指针，也照样公告本局按键。
+局末 `unload → deinit → FreeLibrary → 删除副本`；Start 失败走 `dropLib`。
+`Run()` 的 defer 先做完这些再 close(done)，所以下一局的 `waitTearDown` 等的是整份副本退干净。
+
+- 卸载（`unload_game`）跑在**跑核心的那个线程**上（`Run()` 的 defer），窗口线程不动它。
+- 窗口最多等 4 秒就把书架交回；**下一款在 `Start()` 里等上一次卸载走完**（`waitTearDown`，
+  最多 90 秒，超时给「上一个游戏的核心还没退出，稍后再试」）。
+- 复现工具：`go build -o relaunch.exe ./cmd/relaunch`，
+  `relaunch <retroarch 目录> <核心> <rom> <核心> <rom> ... [每款秒数]`；它自己带一个
+  音频消费者，和 app 的 waveOut 一样把 pipe 抽干（否则核心卡在音频 push 里不出帧）。
+
+**FBNeo 键位（2026-11-30 核对新核心）**：干净驱动会公告 `SET_INPUT_DESCRIPTORS`，
+2026 的那批改版多半不公告。MVS 是例外：`samsho2` 这类公告 `Button A…D`
+（A=B、B=A、C=Y、D=X），`kof98umh` 这类公告 `Button 1…4`（1=B、2=A、3=Y、4=X）。
+MVS 面板的 A…D 遇到编号公告按 A=1…D=4 解析（`padmap.go` 的 `letterSpotNumber`），
+否则中间两颗会互换。六键：`sf2ce`/`ssf2t` 公告 Weak/Medium/Strong Punch = Y/X/L、
+Kick = B/A/R，与旧核心一致。
+
+**没有日志就等于没法查（2026-11-29）**：`-H windowsgui` 没有控制台，以前 stderr 全部
+丢掉。现在写两个文件：
+
+- `数据/logs/GameRoom.log`：`GameRoom 启动`、`核心 init`、`启动/关闭 <核心> | <rom>`、
+  `等待上一款游戏退出`、`异常 0x… @ 0x…(模块)`（VEH 里落盘）。
+- `数据/logs/panic.log`：`debug.SetCrashOutput` 接的 Go 致命错误（concurrent map 等）。
+
+查闪退先看这两个文件最后几行，再看 Windows 事件日志。
+
 ## 数据模型（`数据/launcher.db`）
 
 一张表一件事，键与路径分开：
@@ -75,7 +115,7 @@ go build -ldflags "-s -w -H windowsgui" -o "E:\game\Sim ui_D\exe\GameRoom.exe" .
 | --- | --- |
 | `platform` | `key`（rom 下的目录名，如 `arc`）、`name`、`grp`（货架：`arcade` / `console` / `handheld` / `pc`）、`exts`、`sort` |
 | `menu` | 某平台下的分类：`platform_key` + `name` |
-| `game` | `title`（展示名，导入时是 rom 文件名）与 `rom_path`（相对 `rom/` 的文件路径）分开；`name` 是**目录里查到的大名**（ADB 的「Short name」，如 `Alien vs. Predator`），有它卡片就显示它；`size` 为字节数（INTEGER）；`cover` 为**相对 `数据/`** 的路径（`covers/arc/dino.png`）；`favorite` 布尔；`family` 是手工归到哪张卡下面（0 = 按标题自动）；`solo` 布尔 = 取消合并（标题相同也单独一张卡）；`ips` 是这个 rom 打开的补丁组（`数据/ips` 里的组名，`|` 分隔，见「IPS 补丁」）；`core` 是这个游戏单独指定的核心（空 = 用 sim 的）；`sim_id`（0 = 用平台默认模拟器）|
+| `game` | `title`（展示名，导入时是 rom 文件名）与 `rom_path`（相对 `rom/` 的文件路径）分开；`name` 是**目录里查到的大名**（ADB 的「Short name」，如 `Alien vs. Predator`），有它卡片就显示它；`size` 为字节数（INTEGER）；`cover` 为**相对 `数据/`** 的路径（`covers/arc/dino.png`，DOS&PC98 是标题画面）；`boxart` 是盒图（`covers/dos/<rom>.box.jpg`，只有 DOS&PC98 有）；`favorite` 布尔；`family` 是手工归到哪张卡下面（0 = 按标题自动）；`solo` 布尔 = 取消合并（标题相同也单独一张卡）；`ips` 是这个 rom 打开的补丁组（`数据/ips` 里的组名，`|` 分隔，见「IPS 补丁」）；`core` 是这个游戏单独指定的核心（空 = 用 sim 的）；`sim_id`（0 = 用平台默认模拟器）|
 | `sim` | 模拟器：`exe`（相对工程根或绝对路径）、`core`（RetroArch 核心名，如 `geolith`）、`args`（其余参数，含 `{RomFullPath}` 占位符）、`is_default` |
 | `setting` | `schema`（库版本）、`imported`、`imported_at`、`imported_from` |
 
@@ -86,7 +126,7 @@ go build -ldflags "-s -w -H windowsgui" -o "E:\game\Sim ui_D\exe\GameRoom.exe" .
 - `menu` 里 `_7b9` 这类脏值归到“未分类”（`menu = ''`）；
 - 平台扩展名以**实际 rom 的扩展名**为准，不再沿用旧库那串把 RetroArch 全部支持格式抄进来的表；
 - **只搬封面**：命中的图复制进 `数据/covers/<平台>/`，`cover` 记相对路径，旧安装可以删；
-  视频、GIF、doc、desc 等三十多个媒体目录一律不搬；
+  视频、GIF、doc、desc 等三十多个媒体目录一律不搬（DOS&PC98 的盒图另走 `boxart`，见下）。
 - `size` 用 `os.Stat` 读真实字节数，读不到才退回解析旧的 `"3.93MB"` 文本；
 - 旧库 `sim_conf` 那段 JSON（每个游戏单独指定核心）解析成 `game.core`，只认能确定的，
   互相矛盾的条目宁可留空用 sim 的核心；
@@ -140,9 +180,11 @@ chip 里的「分类」按货架固定，由 `menuAxis` 决定，`(*Library).spl
   （`CASE WHEN` 保护空值，不会把已有的值擦掉），标题走 `library.SetName`。
 - 目标：`missingCovers` 只认 `Group == "arcade"`；`missingInfo` 认街机 + 麻将里
   `publisher = ''` / `year = 0` / `board = ''` **或者标题还是 rom 文件名**的。
-  **DOS&PC98 不走 ADB**（ADB 只有 MAME romset）：封面来自老 DOS 合集的 `theme/title.dos`、
-  `theme/title.PC98`（640×400 的标题画面，横的，正是卡片要的比例），盒图 `boxart.dos` 作后备，
-  统一转成 `数据/covers/<平台>/<rom 文件名>.png`。
+  **DOS&PC98 不走 ADB**（ADB 只有 MAME romset）：每个游戏有两张图。**封面**是它出厂时的
+  **盒图**（竖版，约 0.72，老 SimUI 的 `theme/boxart.dos` / `boxart.PC98`，77+6 张齐全），
+  复制进 `数据/covers/<平台>/<rom 文件名>.box.jpg|png`，`game.boxart` 记相对路径；
+  **标题**是 640×400 的标题画面（`theme/title.dos` / `title.PC98`），已经转成
+  `数据/covers/<平台>/<rom 文件名>.png`，`game.cover` 记它。DOS 货架默认显示盒图。
 - 入口：界面状态栏「补全封面 N」（只在有缺口时出现，`a.fetching` 期间显示 `补全中 n/N · 已新增 m`）
   和无窗口 CLI `-fetch-covers` / `-fetch-info` / `-limit`（**必须跑 exe**，`go run` 的
   `findRoot()` 找不到 `rom/模拟器/数据`）。
@@ -151,7 +193,8 @@ chip 里的「分类」按货架固定，由 `menuAxis` 决定，`(*Library).spl
 
 ## 行为约定
 
-- **只显示封面**：不出视频、不出 GIF、不做右侧介绍面板。
+- **默认只显示封面**：不出视频、不出 GIF、不做右侧介绍面板。DOS&PC98 有两张图（盒图 / 标题画面），
+  顶栏的「封面 / 标题」只切这两张图；**默认是盒图**，也是全库的默认。不再有文字标题列表。
 - **顶栏是平铺的一条，不套层**（Apple TV 味）：`toolbar()` 一条 `Row`（`Left/Right 20`、`Top 14`、
   `Height 46`、`Gap 10`）摆三样东西，**没有任何一样把 chip 包在里面**：
   1. 左：货架按钮，一整颗（`a.glass(el)`：`Radius(14)` + `Material(glass.Glass{Clarity: 0.5,
@@ -174,19 +217,57 @@ chip 里的「分类」按货架固定，由 `menuAxis` 决定，`(*Library).spl
 - **瀑布流是自建的分节列表**：`body()` 用 `ui.Scroll`（`Left/Right 26`、`Top(0)`、`Bottom(34)`、
   `TrackScroll(&a.scroll)`），里面一个 `Box().Height(a.contentH)`，标题行与卡片行都是
   `Absolute().Left(0).Right(0).Top(ln.top)`。`layout(w)` 把版面一次算进 `a.lines`：从 `topGap`
-  起，每节先出一个标题行（`headH + 10`），再每 `cols` 局一行（`cardH + cardGap`），节末
+  起，每节先出一个标题行（`headH + 10`），再每 `cols` 局一行（当前模式的 `tileH + tileGap`），节末
   `secGap`。**只构建视窗内的行**（`from = Y-300`、`to = Y+h+120`），936 局也只建一屏。
-  常量在 `view.go` 顶部：`cardH 172 / cardMin 200 / cardGap 8 / headH 30 / secGap 18 / topGap 74`。
+  **切封面/标题、搜索或改窗口让内容变短时，`body()` 先把 `a.scroll.Y` 夹到 `contentH-(h-34)`**；
+  否则旧的滚动偏移会用在新版面上，`from/to` 越过末尾，末尾整行被裁掉，表现为下面一排空白
+  （`TestScrollClampsAfterContentShrinks` 钉住）。
+  常量在 `view.go` 顶部：`cardH 192` / `cardCoverH 128` / `cardStripH 26` / `cardMin 200` / `cardGap 8` /
+  `simuiMin 120 / simuiCoverMin 120 / simuiMaxCols 12 / simuiCoverMaxCols 8 / simuiGap 6 / simuiStripH 18 /`
+  `headH 30 / secGap 18 / topGap 74`。非 DOS 货架用固定 `cardH/cardCoverH`；只有 DOS&PC98 的
+  `tileW/tileH/tileCoverH` 按当前封面/标题图和列宽算，卡片不要自己写死 128/192。
+  **非 DOS 货架按 `c.Size()` 的物理像素切列（5 天前的行为）**：1696px 宽是 7 列 200-DIP 卡，
+  不是 3 列双倍卡；只有 DOS&PC98 用 `dipSize()` 转 DIP 后再按 SimUI 的 120 最小卡宽切 6 列。
+- **DOS&PC98 的两张图，按货架记住（2026-11-30）**：`viewCover` 是**盒图**（竖版盒装封面，
+  默认），`viewShot` 是 640×400 **标题画面**（横版）。`shelfMode()` 读
+  `a.cfg.View.Modes[货架]`，没有条目或值是旧名 `title` 都当盒图/标题画面处理；非 DOS 货架
+  永远只有盒图，不画切换。右上角「封面 / 标题」小药丸（`modePill`，`chipBase(c,32,false)`）
+  在刷新左边，**只在 DOS&PC98 出现**；点击 `toggleMode()`：记住当前卡和滚动位置、
+  `refilter + restorePlace`、写 `config.json` 的 `view.modes`，只影响当前货架。按钮 label
+  是「切换封面 / 标题画面」，测试按它找按钮。`cardPicture()` 选图：封面模式取
+  `versionTarget(g).BoxArt` → `g.BoxArt` → `g.Cover`（没有盒图才回落标题画面），标题模式取
+  `cardCover(g)`（`versionTarget(g).Cover` → `g.Cover`）。
+- **卡片标题条取封面主色（2026-11-30）**：`tone.go` 的 `coverTone()` 在解封面时顺带算 64×64
+  采样的 4-bit 主色（饱和色桶权重 +35%，灰色桶只有覆盖面积够大才赢），存在 `a.tones[path]`
+  （`imgMu` 保护）。`stripInk()` 拿它做标题条底色，`inkOn()` 用 WCAG 对比度在白/近黑里选字色。
+  未解码/无封面时用中性深色。**激活（`a.chosen`）时 `inverseInk` 交换底色与字色**，标题条
+  从左右内缩 2/高 h-4 长大到左右 -3/高 h+5，封面 `Scale(1.06)` + `Shadow(0,12,30,#000000e6)`，
+  标题条自己也加投影——这是用户要的「底色反色、字体反色、底色变大、缩略图变大+投影」。
+  **标题条宽度跟着画面，不跟卡片**：`coverW = coverH × 位图宽高比`（封顶 `tileW-8`），居中放在
+  卡片里；4:3 封面在宽卡里留黑边时，标题条只和画面同宽，不会拉成一条横贯整卡的空白条。
+  没有封面（`bmp == nil`）才回落到整卡宽；长标题在画面右缘截断。这是标题占位修正，
+  不是封面尺寸回退的一部分。
+  **DOS&PC98 用 SimUI 式小卡**：`simuiShelf()`（货架里有 `library.DOSGroup` 平台）时，
+  封面模式 `coverH = clamp(tileW/0.72, 110, 300)`（竖版，所有盒图都是 0.72 左右），
+  标题模式 `coverH = clamp(tileW*0.625, 64, 176)`（640×400）；两种都是
+  `tileH = 4+coverH+2+simuiStripH+4`，封面模式一行 5–8 张、标题模式 6–12 张。
+  **封面与标题共用同一个最小卡宽 `simuiMin=simuiCoverMin=120`**，封面不再单独缩一号。
+  这种短卡不放 `versionBar`；版本数只在卡片宽度 ≥108 时写在标题条右端（窄的时候省略，
+  版本列表仍在右键菜单里）。其他货架保留 128 高封面 + `versionBar`。
 - **裁剪线在窗口顶，不在药丸下面**：滚动容器从 `Top(0)` 起，封面一滚就穿到窗口最上沿、从药丸
   之间露出来（用户要的"封面透到玻璃下面"）。旧 `GridView` 的 `Padding` 会把裁剪线推到 padding
   的下沿，于是滚起来某一行只剩标题、封面被切一条带 —— 那就是"顶部封面被挡住"的根因，别再退回
   `GridView`。
-- **顶栏三颗胶囊一模一样**：左边的货架按钮（`shelfSwitch`）和右边的搜索框（`searchField`）都走
-  `chipBase(c, 32, …)`，跟中间的 chip 同形同高（32）、同半径（16）、同一层玻璃。顶栏 `Row` 仍是
-  `Height(46)`，三颗矮胶囊居中摆在里面；**不要**再给左右两侧套 46 高的整块玻璃——那会立刻又
-  「套层」。`layout_test.go` 的 `TestTopBarIsFlat` / `TestTopBarPillsAreOneHeight` 钉着这条。
-- **搜索框左边是「刷新」**（2026-11-24）：`refreshPill` 也是 `chipBase(c, 32, …)` 的同款胶囊，和搜索框
-  一起包在一条 `Gap(6)` 的小 `Row` 里贴在最右端（不和 chip 混在一起）。按一下 → 下一帧开头先
+- **顶栏的小胶囊一模一样**：左边的货架按钮（`shelfSwitch`）、中间的 chip、右边的「封面 /
+  标题」（只有 DOS&PC98 画）、刷新（`refreshPill`）和搜索框（`searchField`）都走同一个
+  `chipBase`，同形同高（32）、同半径（16）、同一层玻璃。顶栏 `Row` 仍是 `Height(46)`，小胶囊
+  居中摆在里面；**不要**再给左右两侧套 46 高的整块玻璃——那会立刻又「套层」。
+  `layout_test.go` 的 `TestTopBarIsFlat` / `TestTopBarPillsAreOneHeight` 钉着这条。
+- **刷新左边多了「封面 / 标题」**（2026-11-30）：`modePill` 在最右小 `Row` 里排在 `refreshPill`
+  前面（`Gap 6`），只在 DOS&PC98 出现，切的是**盒图 / 标题画面**，不是文字列表；默认盒图。
+  其他货架只有一张图，所以整颗不画。
+- **搜索框左边是「刷新」**（2026-11-24）：`refreshPill` 也是 `chipBase(c, 32, …)` 的同款胶囊，和
+  搜索框一起包在一条 `Gap(6)` 的小 `Row` 里贴在最右端（不和 chip 混在一起）。按一下 → 下一帧开头先
   `library.Rescan` 扫 rom 目录，再 `a.reload` 重读 `launcher.db`（详见下面「刷新不只重读库」）。
 - **搜索同时比游戏名和 rom 名**（2026-11-24）：`versionMatches` 以前只比 `Title`，现在也比 `romFile(RomPath)`
   整份文件名（含扩展名），所以「hsf2」「mjelctrn」这种文件上写的名字、连「hsf2.zip」这种带后缀的写法
@@ -301,8 +382,9 @@ chip 里的「分类」按货架固定，由 `menuAxis` 决定，`(*Library).spl
   - **每行写完整名字**（2026-11-24）：`versionName(m)` = 整个标题（同名两份才补 `· rom名`），基准那份也写自己的
     全名——不再有「主 ROM」这一行，是不是正在跑只靠行尾那个 `✓` 和橙色底。卡面上那个小按钮仍旧用短标签
     `versionLabel`（只写尾巴，如 `霸王丸地狱变 sp`），那里面子小，写全名会溢出。
-  - **封面跟着默认版本走**：`card()` 里画封面用 `a.cardCover(g)` —— `versionTarget(g).Cover`，那一版没封面
-    才回落到基准卡自己的。切默认版本，标题下那张图跟着换（`TestCardCoverFollowsTheDefaultVersion`）。
+  - **图跟着默认版本走**：`card()` 里画图用 `a.cardPicture(g)`：封面模式优先
+    `versionTarget(g).BoxArt`，标题模式用 `versionTarget(g).Cover`，那一版没有才回落到基准卡
+    自己的。切默认版本，标题下那张图跟着换（`TestCardCoverFollowsTheDefaultVersion`）。
 - **IPS 补丁**（2026-11-24，`internal/ips` + `internal/app/ipsrow.go`）：rom 的 `.ips` 补丁由前端自己套，
   核心只管读前端交过去的文件。
   - **位置是 `数据/ips/<rom 文件名去扩展名>/`**（如 `数据/ips/jojojr1/`），一个目录一个 set，跟 MAME Plus
@@ -366,7 +448,8 @@ chip 里的「分类」按货架固定，由 `menuAxis` 决定，`(*Library).spl
   想默认开基板再说，先看一遍 `go run ./cmd/boards -platform arc`。
 - 进一个货架、或切到机种轴时，选的是**局数最多**的那台机器（`biggestPlatform`），不是平台表第一行
   ——否则家用机会开局停在只有 1 个游戏的 3DO。
-- 封面用 `Fit(Contain)` 保持原始比例（街机 flyer 不裁切），卡片本身 16:9 左右。
+- 封面用 `Fit(Contain)` 保持原始比例（街机 flyer 不裁切；DOS 盒图竖版、标题画面横版，
+  都由 `layout` 那套 0.72 / 0.625 高度决定），卡片本身 16:9 左右。
 - **第一版只启动 RetroArch**：`internal/launch` 只认 `retroarch.exe`；其它模拟器只在状态栏
   提示“本版只启动 RetroArch”。
 - **「双击或 Enter」两种都要能开**：卡片自己的 `DoubleClicked()` 是一路；Enter 挂在**卡片**上
@@ -391,7 +474,7 @@ chip 里的「分类」按货架固定，由 `menuAxis` 决定，`(*Library).spl
   已置空改用 sim 的核心。改完核对：`sim` 里 25 个不同的核心名，`cores/` 下 52 个
   `*_libretro.dll` 全部命中，无缺失。
 - macOS 上传 `.app` 会自动指向 `Contents/MacOS/<名字>`。
-- 主页 3–8 列随窗口宽度自适应（`cardMin 200` 保底宽，最多 8 列）；Enter 或双击启动；搜索框按标题过滤。
+- 主页按窗口宽度自适应：非 DOS 货架用 `c.Size()` 物理像素和 `cardMin 200`（1696px 宽 7 列，窗口够宽最多 8 列）；DOS&PC98 用 `dipSize()` 转 DIP 后按 SimUI 的 120 最小卡宽切 6 列；Enter 或双击启动；搜索框按标题过滤。
 
 ## 滤镜怎么落到 RetroArch 里
 
@@ -477,7 +560,7 @@ shader），只认 `config/` 下的 per-content 全局预设。所以 `launch.In
   交给 RetroArch 自己窗口的游戏没有状态可存）。点开是同一套玻璃面板（`savepanel.go`，宽 596、内边距 24），
   上半是 **3×3 九格截图票位**，下半是 **时间轴 + 读取/删除**。
 - **打开面板 = 暂停**：`toggleSaves()` 与 `filtersOpen`/`padsOpen` 互斥，并 `a.core.Pause(true)`；关闭
-  （✕ / Esc / `继续` / 再点胶囊）走 `closeSaves()`：清空回退行、`Pause(false)`。暂停由核心自己实现
+  （✕ / Esc / `继续` / 再点胶囊）走 `closeSaves()`：保留检查点、`Pause(false)`。暂停由核心自己实现
   （`session_windows.go` 的 `paused`/`stepOnce`）：暂停时仍走 timing 和 `onFrame`，所以页面照常重绘、
   任务队列照常被吃掉；`Step()` 只放一帧。
 - **票位**（`saves.go`）：一个槽 = 三个文件，落在 `数据/存档/<平台>-<rom名>/` 下，文件名 `save-<n>.state`
@@ -486,16 +569,17 @@ shader），只认 `config/` 下的 per-content 全局预设。所以 `launch.In
   缩略图按路径缓存在 `a.shots`，点 `删除` 时释放。空位显示 `＋ 建档`，**点空位 = 立刻存档**；
   有图的位置点一下只是**选中**（`slotSel`），读取/删除要再按按钮——一次点击不会既存档又覆盖。
   `读取` = `loadFrom()`：`LoadState` 进去 + `Step()` 一帧让玻璃显示那一瞬，并把回退行重置。
-- **回退行**（`rewind.go`）：`OnFrame` 里每帧调 `captureRewind()`，在核心线程、`retro_run` 之后调
-  `SaveStateNow()` 存一份。**分段以 100ms 计，不是按帧**：`rewindPlan(size,fps,cost)` 里
-  `step = round(fps × 0.1)`（60fps = 6 帧、50fps = 5 帧），`max = 2 秒 / step`（两条夹：128MB 与 240 条）。
-  成本超预算时**整段往上抬到下一个 100ms**（一个状态要 15ms 写不完一次 100ms，就变 12 帧 = 200ms），
-  所以读数永远是整百毫秒，不会出现 133ms 这种碎数。注意 `Do()` 一次往返固定 ≈16ms（一个帧边界的延迟），
-  预算只看核心线程内的 raw 成本。
-- 时间轴（`rewindTrack`）：一条与条目等距的条，读数 `已回退 200 ms`、旁边 `覆盖 2.0 秒 · 每格 100 ms`
-  （`Span` 按整段算：20 段 = 2 秒，不是首尾相差的 1.9 秒），`继续` 回到实时。**拖动就是回退**：
-  按住轨道往左拖，按 `dx / (轨宽/(条数-1))` 映射到条目（`scrubDrag` 记起点条目与累计位移），
-  每落到一条就 `rewindTo(i)` = `LoadState` + `Step()`。往回拖到底是最早的一条，往右拖到底回到最新。
+- **回退行**（`rewind.go`）：**手动检查点，不跟时钟**。`OnFrame` 里不再存状态——MAME 一份 26MB 的
+  状态要写 16–25ms，每 0.2–0.4 秒存一次就是每秒 3–5 次停顿，麻将从 59fps 掉到 40fps 的根因。现在
+   面板打开（已暂停）时自动记下当前一刻，之后每按一次 `记一格` 追加一条；`captureCheckpoint()` 走
+   `SaveState()`（核心线程任务队列），暂停下那 16–25ms 玩家看不到。行的大小只按字节算：
+   `checkpointMax(size) = 128MB / size`，上限 240 条；一份状态超过 64MB 就只留存档票位、不开检查点。
+  不再有 `rewindPlan`、100ms 分段或按成本拉长间隔的逻辑。
+- 时间轴（`rewindTrack`）：一条与检查点等距的条，读数 `已回退 2.0 秒`、旁边 `覆盖 6.0 秒 · 手动`
+  （`Span` 是首尾检查点之间的游戏时间），`继续` 回到实时。**拖动就是回退**：按住轨道往左拖，
+  按 `dx / (轨宽/(条数-1))` 映射到检查点（`scrubDrag` 记起点条目与累计位移），每落到一条就
+  `rewindTo(i)` = `LoadState` + `Step()`。往回拖到底是最早的一条，往右拖到底回到最新。面板顶部另有一颗
+  `记一格`，按一次把当前一刻追加到行尾。
 - **不能存档的核心，格子上就是一个 ✕**（`canSave()` / `savable()`）：核心 `retro_serialize_size` 答 0，
   或者第一次捕获就 PB 回来的空格子（回退行记成 `planned && step<=0`），九格全画 ✕ + `不支持`，
   点它只在底部说一句 `这个核心不能存档`，不写任何文件；没有游戏时（`a.core == nil`）不判这一条。
@@ -567,7 +651,7 @@ shader），只认 `config/` 下的 per-content 全局预设。所以 `launch.In
 | PSP | `ppsspp` | ok（约 2 秒后出画） | 是 | 36MB | 102 / 66 | 500ms × 3 |
 | DC / NAOMI / Atomiswave | `flycast` | ok（NAOMI 先出 GD-ROM 标） | 是 | 27–59MB | 100–365 / 62–182 | 1s × 2 |
 | 3DO | `opera`（730KB 2026-11 构建） | ok（约 3 秒后出画） | 是 | 6.6MB | 24 / 33 | 200ms × 10 |
-| DOS | `dosbox_pure` | ok | 是 | 1.4MB | 17 / 31 | 200ms × 10 |
+| DOS | `dosbox_pure`（1.0-preview8，2026-11-29） | ok | 是 | 1.4MB | 17 / 31 | 200ms × 10 |
 | PC98 | `np2kai` | ok | 是 | 10.7MB | 77 / 62 | 500ms × 3 |
 | 3DS | `citra` | ok（约 2 秒后出画） | 是 | 12.7MB | 531 / 1036 | **没有**（只有九格） |
 | Wii / GC | `dolphin` | ok | 是 | 107MB | 1232 / 935 | **没有**（只有九格） |
@@ -707,16 +791,42 @@ flycast / geolith / mednafen_saturn / opera` 十一个核上，`sim` 表的 `nam
   `fromRomName` 补年份与厂商，`(TW)/(JP)` 这类两位大写地名不当厂商；`titleFromRomName` 把
   `Ash. (1994)(HimeyaSoft)(TW)[cr]` 收成 `Ash.` 当显示名（`title` 列仍存完整 rom 名）；
   `makerAlias` 把 `天堂鳥→天堂鸟` 这类简繁两种写法并成一个 chip。
+- **盒图导入**：`ImportDOS` 的 `boxArtInto()` 会从老 SimUI 的 `theme/boxart.dos` / `boxart.PC98`
+  按 rom 主名找盒图，复制成 `数据/covers/<平台>/<rom 主名>.box.<原扩展名>`，写
+  `game.boxart`（`boxart` 列在 `library.Open` 里补，旧库不用重建）。已经导入过的库用
+  `go run ./cmd/dosboxart` 补一次（`-dry` 只列计划）；83 张盒图 1:1 对应 DOS/PC98。
 - PC98 的 zip 必须**先解出镜像**（`7z x -o"rom\pc98\<游戏名>" *.hdi *.fdi *.d88`），
   `imageIn()` 从游戏目录里挑镜像——所以一个游戏一个目录。
 - `np2kai` 要 `模拟器/RetroArch/system/np2kai/`（`bios.rom`、`FONT.ROM`、`font.bmp`、
   `2608_*.wav`、`np2kai.cfg`）。老合集那份 `np2kai.cfg` 里硬写了别人的
   `HDD1FILE = D:\DOSBox\...\MEI.hdi`（会把某款游戏强行挂在 C 盘）和 `fontfile` 绝对路径，
   **已清空并改到本工程路径**。
-- PC98 六局的实机状态（各跑 30～70 秒截图核对）：`NANPA2.hdi`（Doukyuusei 2 PC98 版，进到日文
-  字体检测+状态栏）、`FUKEI.fdi`、`MEI.hdi`（`2003 WWW.AGAGOLF.COM` 开场）、`MFIGHT.hdi`、
-  `SHIKUMI.hdi` 都起来了；只剩 `TFKIKOU.hdi` 仍是纯黑。注意 **np2kai 的帧是居中渲染**的，
-  按 DOS 那种左上角去裁剪会误判成黑屏。np2kai 会**直接写镜像**存档（本工程没有 overlay）。
+- **np2kai 的 `HDD1FILE` 会把自己写脏（2026-11-30）**：核心关闭时把本次挂载的镜像写回
+  `np2kai.cfg` 的 `HDD1FILE`；下一次启动会同时挂 content 和这份旧盘，PC98 直接黑屏（帧和
+  声音都在跑，画面全黑）。`launchGame` 在启动 np2kai 前调 `clearNP2HDD(systemDir)`
+  （`internal/app/np2kai.go`，测试 `np2kai_test.go`）清空 `HDD1FILE`/`HDD2FILE`，字体路径
+  不动。当前配置已清空；只清一次不够，必须每局启动前清。
+- **PC98 兼容实测（2026-12-01 修正）**：6 个镜像里 5 个能进：`NANPA2.hdi`（改名画面）、
+  `MEI.hdi`（开场树）、`MFIGHT.hdi`（约 50 秒才到标题）、`SHIKUMI.hdi`（标题）、
+  `TFKIKOU.hdi`（**约 100–120 秒才进 TOPMENU，60 秒会误判黑屏**）。`FUKEI.fdi` 跑 300 秒
+  仍纯黑。np2kai 2022-06-27 与 2026-11-30 nightly（2,667,998 B，SHA256 `5C702206...`）结果
+  一样，换新版不解决 `FUKEI`。
+- **`TFKIKOU` 不需要 A: 软盘（2026-12-01 实测）**：它的 `CONFIG.SYS` 虽然写
+  `DEVICE=A:\DOS\HIMEM.SYS`，但镜像自带 `C:\DOS`，np2kai 启动 100 秒后能自己进游戏；
+  60 秒黑屏只是启动慢。**不要**给它塞 `FDD1FILE`——np2kai 的 `FDD1FILE` 实际不挂 A:，
+  只会让配置变脏。
+- **`FUKEI` 是唯一还没进 np2kai 的**：它没有 DOS 启动链，`FUKEI.fdi` 的引导扇区是
+  Yam 的 `Nightmare / Dream Network HOST boot system`，不是 DOS。SimUI 的 `dosbox.conf`
+  是用 DOSBox-X 内置 DOS `imgmount A FUKEI.fdi`，再 `A:`、`cd \`、`call AUTOEXEC.BAT`，
+  **根本不 boot 这张盘**。np2kai 只能 content 挂一张盘，不能同时把 DOS 宿主放 C:、把
+  FUKEI 放 A:；把 FUKEI 文件拷进 NANPA2 宿主 C: 后 `ADV` 仍在 `DRI/ADV` 阶段报
+  `(A), (R), I, (F)?` 磁盘错误。要让它跑，需要一张真正的 PC-98 DOS 启动盘，让 A: 同时
+  是 DOS 盘和游戏盘；当前 np2kai 路径还没做出来。
+- PC98 六局的实机状态（各跑 30–180 秒截图核对）：`NANPA2.hdi`（Doukyuusei 2 PC98 版，进到日文
+  字体检测+状态栏）、`MEI.hdi`（`2003 WWW.AGAGOLF.COM` 开场）、`MFIGHT.hdi`（标题）、
+  `SHIKUMI.hdi`（标题）、`TFKIKOU.hdi`（TOPMENU，约 100–120 秒）都起来了；只剩
+  `FUKEI.fdi` 仍纯黑。注意 **np2kai 的帧是居中渲染**的，按 DOS 那种左上角去裁剪会误判成黑屏。
+  np2kai 会**直接写镜像**存档（本工程没有 overlay）。
 - DOSBox Pure 默认起来是它自己的 START MENU（列出 zip 里的 exe）。本工程不用这套：**双击直启**
   靠 `internal/library/doslaunch.go` 在导入时往每个 zip 根目录写一份 `DOSBOX.BAT`
   （Pure 官方机制：内容里有 `DOSBOX.BAT` 就**跳过菜单直接执行**，前端无关）。
@@ -743,6 +853,27 @@ flycast / geolith / mednafen_saturn / opera` 十一个核上，`sim` 表的 `nam
     **每个条目 CRC 不变**（只有新增的 60 字节批处理是新的），重打包 1.6 GB 也不重压缩。
   - 注意：注入会改 zip 内容，用户重新从老合集拷原包回来会把这层"直启"覆盖掉——
     重跑一次 `-import-dos` 就补回来。
+- **输入（2026-11-30 修通）**：DOSBox Pure **不轮询** `RETRO_DEVICE_KEYBOARD`，物理键盘只走
+  `RETRO_ENVIRONMENT_SET_KEYBOARD_CALLBACK`（环境命令 **12**）；前端注册的回调一帧发一次
+  按下/抬起，`character` 传 0，Caps/Num/Scroll 走 `RETROKMOD` 位。DOS/PC-98 的按键表是
+  `core.DesktopKeys()` 的整块桌面键盘（字母、数字、标点、方向、F1–F12、左右修饰键、锁定键、
+  小键盘、Pause/Print/Oem102），不再只给 12 个手柄键；`padLive == ""` 即这两类机种。
+  - Escape 归游戏（DOS 自己的菜单都靠它），这两类机种不放 `backButton` 的 Esc 快捷键；
+    退出用左上角返回箭头。
+- **鼠标（2026-11-30 修定位）**：DOS 核心的鼠标是**相对的**，只收 mickeys、不收位置。
+  `pumpMouse` 在核心线程的 `OnFrame` 里每帧跑一次：记录客人光标在核心像素里的位置
+  （`mouseGX/GY`），把桌面指针在画面上的位置当目标，算出还差多少、按核心的灵敏度换成正的
+  `DX/DY`；这样内外两个光标落在同一处，而不是各走各的速度。
+  - 灵敏度实测（1.0-preview8）：水平 mickeys/像素 = `640/画面宽`（320 宽→2，640 宽→1）；
+    垂直恒为 2（200 高、480 高都实测过）。分辨率一变就把记录位置重置到画面中心——DOSBox
+    自己 reset 也在中心。
+  - 每帧最多走 24 个客人像素，避免一步跨过 DOSBox 的双倍速阈值；指针在画面外时移动和按键
+    都不喂给核心，面板/返回箭头正常用桌面指针。
+- **核心版本**：2026-11-30 由 buildbot 的 `dosbox_pure` 0.9.7（2022-07-15，3,382,272 B）换成
+  **1.0-preview8**（2026-11-29，3,888,128 B）；旧核备份 `E:\game\tmp\dosbox_pure_0.9.7.dll`，
+  新核包 `E:\game\tmp\dosbox_pure_latest.zip`。新核扩展名多了 `chd` 和目录；
+  `DOSBox-pure.opt` 的 `dosbox_pure_menu_time` 从 5 改为 0（否则每次启动多等 5 秒菜单，
+  大 zip 黑屏更久），原文件备份 `E:\game\tmp\DOSBox-pure.opt.bak`。
 
 ## 外部程序的滤镜（`takeover_windows.go`）
 

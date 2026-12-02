@@ -144,7 +144,6 @@ func (a *App) padCheckKeys(l *padLayout, prof map[string]padBind, keys map[int]b
 	fmt.Fprintln(f, line)
 }
 
-
 // --- what each button of a panel presses, per core ---
 
 // retroNames are the words a core uses when it is talking about the retropad
@@ -239,6 +238,18 @@ func padIDsFor(l *padLayout, descs []core.InputDesc) map[string][]int {
 			}
 			continue
 		}
+		// A NeoGeo panel labels its four buttons A…D, and the latest FBNeo build
+		// announces the same machine's buttons as "Button 1"…"Button 4" instead of
+		// "Button A"…"Button D": the letter on the panel is the number in the
+		// announcement (A is 1, B is 2, C is 3, D is 4), so the two middle buttons
+		// do not land on each other's ids.
+		if num := letterSpotNumber(s.Label); num > 0 {
+			if id, ok := byNumber[num]; ok {
+				ids[s.ID] = []int{id}
+				named++
+				continue
+			}
+		}
 		if v, ok := padRetroIds[targetsOf(s)[0]]; ok && v >= 0 {
 			ids[s.ID] = []int{v}
 		}
@@ -309,6 +320,26 @@ func buttonNumberOf(name string) int {
 			n, _ := strconv.Atoi(g)
 			return n
 		}
+	}
+	return 0
+}
+
+// letterSpotNumber is the machine button a lettered panel label stands for when
+// the core numbers its buttons: A…D are Button 1…4.
+func letterSpotNumber(label string) int {
+	l := strings.ToLower(strings.TrimSpace(label))
+	if len(l) != 1 {
+		return 0
+	}
+	switch l[0] {
+	case 'a':
+		return 1
+	case 'b':
+		return 2
+	case 'c':
+		return 3
+	case 'd':
+		return 4
 	}
 	return 0
 }

@@ -21,26 +21,26 @@ import (
 )
 
 type report struct {
-	Core    string `json:"core"`
-	Rom     string `json:"rom"`
-	Status  string `json:"status"` // ok / no_frame / black / start_fail / panic / timeout
-	Err     string `json:"err,omitempty"`
-	Frames  int    `json:"frames"`
+	Core    string  `json:"core"`
+	Rom     string  `json:"rom"`
+	Status  string  `json:"status"` // ok / no_frame / black / start_fail / panic / timeout
+	Err     string  `json:"err,omitempty"`
+	Frames  int     `json:"frames"`
 	FPS     float64 `json:"fps"`
-	W       int    `json:"w"`
-	H       int    `json:"h"`
-	Colors  int    `json:"colors"`
+	W       int     `json:"w"`
+	H       int     `json:"h"`
+	Colors  int     `json:"colors"`
 	Mean    float64 `json:"mean"`
-	Audio   int64  `json:"audio"`
-	Format  int    `json:"format"`
-	CanSave bool   `json:"can_save"`
-	Declare int    `json:"declare"`
-	Saved   int    `json:"saved"`
-	LoadOK  bool   `json:"load_ok"`
-	SaveMS  int64  `json:"save_ms"`
-	LoadMS  int64  `json:"load_ms"`
-	LoadS   int64  `json:"start_ms"`
-	Note    string `json:"note,omitempty"`
+	Audio   int64   `json:"audio"`
+	Format  int     `json:"format"`
+	CanSave bool    `json:"can_save"`
+	Declare int     `json:"declare"`
+	Saved   int     `json:"saved"`
+	LoadOK  bool    `json:"load_ok"`
+	SaveMS  int64   `json:"save_ms"`
+	LoadMS  int64   `json:"load_ms"`
+	LoadS   int64   `json:"start_ms"`
+	Note    string  `json:"note,omitempty"`
 }
 
 func main() {
@@ -49,6 +49,18 @@ func main() {
 	rom := flag.String("rom", "", "rom path")
 	secs := flag.Float64("secs", 3, "seconds to step")
 	png := flag.String("png", "", "write the last frame here")
+	mount := flag.String("mount", "", "second disk image to insert after boot")
+	mountAt := flag.Float64("mountat", 30, "seconds before inserting -mount")
+	enterAt := flag.Float64("enterat", 0, "seconds before pressing Return (0 = never)")
+	typeAt := flag.Float64("typeat", 0, "seconds before typing -typestr (0 = never)")
+	typeStr := flag.String("typestr", "", "keys to type at -typeat, as ASCII")
+	clickAt := flag.Float64("clickat", 0, "seconds before clicking the screen")
+	clickX := flag.Int("clickx", 0x4000, "mouse x for -clickat")
+	clickY := flag.Int("clicky", 0x4000, "mouse y for -clickat")
+	moveAt := flag.Float64("moveat", 0, "seconds before moving the pointer")
+	moveX := flag.Int("movex", 0, "relative x per frame from -moveat")
+	moveY := flag.Int("movey", 0, "relative y per frame from -moveat")
+	moveN := flag.Int("moven", 60, "frames to move for")
 	flag.Parse()
 	rep := report{Core: *coreName, Rom: *rom}
 
@@ -96,7 +108,7 @@ func main() {
 		}()
 		runtime.LockOSThread()
 		t0 := time.Now()
-		sess, startErr = core.Start(corePath, *rom, sysDir)
+		sess, startErr = core.Start(corePath, *rom, sysDir, "np2kai_drive=FDD1", "np2kai_inputmouse=ON")
 		rep.LoadS = time.Since(t0).Milliseconds()
 		loadedCh <- struct{}{}
 		if startErr != nil {
@@ -116,6 +128,12 @@ func main() {
 	close(gate)
 
 	deadline := time.Now().Add(time.Duration(*secs * float64(time.Second)))
+	started := time.Now()
+	mounted, entered := false, false
+	typed := false
+	clicked := false
+	moved := 0
+	moveStarted := false
 	// The sound is drained and thrown away: a core that makes audio waits for
 	// the output to take it, and this probe has no output to hand it to.
 	go func() {
@@ -128,6 +146,42 @@ func main() {
 	}()
 	for time.Now().Before(deadline) {
 		time.Sleep(200 * time.Millisecond)
+		elapsed := time.Since(started).Seconds()
+		if !mounted && *mount != "" && elapsed >= *mountAt {
+			if sess.MountDisk(0, *mount) {
+				fmt.Fprintf(os.Stderr, "mount: %s at %.1fs\n", *mount, elapsed)
+			} else {
+				fmt.Fprintf(os.Stderr, "mount failed at %.1fs\n", elapsed)
+			}
+			mounted = true
+		}
+		if !entered && *enterAt > 0 && elapsed >= *enterAt {
+			sess.TapKey(13)
+			entered = true
+		}
+		if !typed && *typeAt > 0 && *typeStr != "" && elapsed >= *typeAt {
+			// Each key goes down and up with a gap, the way a person types:
+			// DOS reads a scan code at a time, not a pasted line.
+			for _, r := range *typeStr {
+				sess.TapKey(int(r))
+			}
+			typed = true
+		}
+		if !moveStarted && *moveAt > 0 && elapsed >= *moveAt {
+			for i := 0; i < *moveN; i++ {
+				sess.SetMouse(core.MouseState{X: uint16(int16(*moveX)), Y: uint16(int16(*moveY))})
+				time.Sleep(16 * time.Millisecond)
+			}
+			moved = *moveN
+			moveStarted = true
+			fmt.Fprintf(os.Stderr, "move: %d frames at %.1fs\n", moved, elapsed)
+		}
+		if !clicked && *clickAt > 0 && elapsed >= *clickAt {
+			sess.SetMouse(core.MouseState{X: uint16(*clickX), Y: uint16(*clickY), Buttons: 1})
+			time.Sleep(120 * time.Millisecond)
+			sess.SetMouse(core.MouseState{X: uint16(*clickX), Y: uint16(*clickY)})
+			clicked = true
+		}
 		if sess.Frames() >= int(sess.FPS()*float64(*secs)) {
 			break
 		}

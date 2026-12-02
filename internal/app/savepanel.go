@@ -68,24 +68,26 @@ func (a *App) toggleSaves() {
 		return
 	}
 	a.savesOpen = !a.savesOpen
-	a.filtersOpen, a.padsOpen, a.cap = false, false, ""
+	a.filtersOpen, a.padsOpen, a.toolsOpen, a.cap = false, false, false, ""
 	a.slotSel, a.slotNote = 0, ""
 	a.scrub = scrubDrag{}
 	if a.savesOpen {
 		a.scanSaves()
 		a.rew.freeze(true)
 		a.core.Pause(true)
+		a.captureCheckpoint()
 		return
 	}
 	a.closeSaves()
 }
 
-// closeSaves lets the game go on from wherever the panel left it, with a fresh
-// row: what was rewound past is not offered again.
+// closeSaves lets the game go on from wherever the panel left it. The
+// checkpoints stay: they are moments the player asked to keep, not a clock that
+// kept running behind the panel.
 func (a *App) closeSaves() {
 	a.savesOpen = false
 	a.scrub = scrubDrag{}
-	a.rew.reset()
+	a.rew.freeze(false)
 	if a.core != nil {
 		a.core.Pause(false)
 	}
@@ -229,19 +231,35 @@ func (a *App) rewindRow(c *ui.Context, t *ui.Theme, v rewindView) {
 		ui.Text(c, "时间轴").FontSize(10).FontWeight(600).
 			TextColor(t.Text.Alpha(0.85)).SingleLine()
 		if v.Count > 1 {
-			ui.Text(c, fmt.Sprintf("覆盖 %s · 每格 %s", spanText(v.Span), spanText(v.Seg))).
-				FontSize(9.5).TextColor(t.TextMuted.Alpha(0.55)).SingleLine()
+			label := fmt.Sprintf("覆盖 %s · 每格 %s", spanText(v.Span), spanText(v.Seg))
+			if v.Seg <= 0 {
+				label = fmt.Sprintf("覆盖 %s · 手动", spanText(v.Span))
+			}
+			ui.Text(c, label).FontSize(9.5).
+				TextColor(t.TextMuted.Alpha(0.55)).SingleLine()
 		} else if v.Note != "" {
 			ui.Text(c, v.Note).FontSize(9.5).
 				TextColor(t.TextMuted.Alpha(0.65)).SingleLine()
+		} else if v.Count == 1 {
+			ui.Text(c, "1 个检查点").FontSize(9.5).
+				TextColor(t.TextMuted.Alpha(0.55)).SingleLine()
 		} else {
-			ui.Text(c, "还没有可回退的分段").FontSize(9.5).
+			ui.Text(c, "还没有检查点，点“记一格”存一个").FontSize(9.5).
 				TextColor(t.TextMuted.Alpha(0.55)).SingleLine()
 		}
 		ui.Box(c).Grow(1)
 		if v.Back > 0 {
 			ui.Text(c, fmt.Sprintf("已回退 %s", spanText(v.Back))).FontSize(10.5).
 				TextColor(t.Accent).SingleLine()
+		}
+		add := ui.ButtonBase(c).Width(54).Height(24).Radius(12).Center().
+			Material(glass.Glass{Clarity: 0.7, Tint: ui.Hex("#e8763a33")}).
+			Border(1, ui.Hex("#e8763a66"))
+		add.Children(func() {
+			ui.Text(c, "记一格").FontSize(10.5).TextColor(t.Text.Alpha(0.9)).SingleLine()
+		})
+		if add.Clicked() {
+			a.captureCheckpoint()
 		}
 		cont := ui.ButtonBase(c).Width(58).Height(24).Radius(12).Center().
 			Material(glass.Glass{Clarity: 0.7, Tint: ui.Hex("#e8763a33")}).

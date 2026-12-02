@@ -61,6 +61,23 @@ func TestFBNeoStreetFighterOrder(t *testing.T) {
 	}
 }
 
+// TestFBNeoNeoGeoNumberedOrder: the current FBNeo build announces a NeoGeo
+// cartridge's four buttons as "Button 1"…"Button 4" instead of "Button A"…"Button
+// D" (read out of kof98umh on 2026-11-30: 1=B, 2=A, 3=Y, 4=X). The MVS panel's
+// letters still have to reach the same machine buttons, so A is 1, B is 2, C is 3
+// and D is 4 — otherwise the middle two buttons swap.
+func TestFBNeoNeoGeoNumberedOrder(t *testing.T) {
+	descs := says(2, "Coin", 3, "Start",
+		0, "Button 1", 8, "Button 2", 1, "Button 3", 9, "Button 4")
+	ids := padIDsFor(padLayoutFor("mvs"), descs)
+	want := map[string][]int{"b": {padB}, "y": {padA}, "a": {padY}, "x": {padX}}
+	for spot, w := range want {
+		if got := idsOf(ids, spot); len(got) != 1 || got[0] != w[0] {
+			t.Errorf("%s presses %v, want %v", spot, got, w)
+		}
+	}
+}
+
 // TestFBNeoNeoGeoOrder: a NeoGeo panel names its buttons A to D, and FBNeo reads
 // A from B, B from A, C from Y, D from X — the panel's letters are the machine's,
 // not the retropad's.
@@ -242,12 +259,12 @@ func TestMAME2003PlusStreetFighterNumbersItsButtons(t *testing.T) {
 	l := padPanelFor(padLayoutFor("cps2"), descs)
 	ids := padIDsFor(l, descs)
 	want := map[string][]int{
-		"b":   {padB},            // 1 轻拳 = B1
-		"y":   {padA},            // 2 中拳 = B2
-		"a":   {padY},            // 3 重拳 = B3
-		"x":   {padX},            // 4 轻脚 = B4
-		"l":   {padL},            // 5 中脚 = B5
-		"r":   {padR},            // 6 重脚 = B6
+		"b":   {padB},             // 1 轻拳 = B1
+		"y":   {padA},             // 2 中拳 = B2
+		"a":   {padY},             // 3 重拳 = B3
+		"x":   {padX},             // 4 轻脚 = B4
+		"l":   {padL},             // 5 中脚 = B5
+		"r":   {padR},             // 6 重脚 = B6
 		"abc": {padB, padA, padY}, // the three punches, in the order the keys name them
 		"def": {padX, padL, padR},
 	}
@@ -326,6 +343,3 @@ func TestConsolesAlreadyAgree(t *testing.T) {
 	sames("md", says(0, "B", 8, "A", 1, "Start", 2, "Select"))
 	sames("fc", says(0, "B", 8, "A", 2, "Select", 3, "Start"))
 }
-
-
-

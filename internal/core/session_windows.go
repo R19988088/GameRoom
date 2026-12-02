@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -36,15 +37,36 @@ const (
 	DevicePointer  = 6
 )
 
+// retroDiskControl is the table a core hands the frontend with
+// RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE. The functions live in the core
+// DLL and stay valid while the library is loaded.
+type retroDiskControl struct {
+	setEject, getEject, getImage, setImage uintptr
+	getNum, replace, add                   uintptr
+}
+
 // Session is one running game.
 type Session struct {
-	dll uintptr
+	dll  uintptr
+	path string // the core's DLL, as it was loaded
+	rom  string // the content, as Start was given it
+	lib  *coreLib
+	// ran says the stepping goroutine has taken the core over: from then on the
+	// teardown belongs to that goroutine too, so the core is never taken down on
+	// a thread that has nothing to do with it.
+	ran     atomic.Bool
+	finOnce sync.Once
 
 	setEnv, setVideo, setAudio, setAudioBatch, setInputPoll, setInputState uintptr
 	init, loadGame, reset, run, unload, deinit, getAVInfo, getSystemInfo   uintptr
 	// setPort plugs a controller into a port: a core that reads the device
 	// type leaves its input uninitialised until one is announced.
 	setPort uintptr
+
+	// disk is the core's own disk-swap table, for a core that mounts more than
+	// one floppy: the frontend keeps the callbacks the core handed over and can
+	// put a second image in a drive after the machine has already booted.
+	disk *retroDiskControl
 
 	// descs is what the core said about its own buttons (SET_INPUT_DESCRIPTORS),
 	// the machine's names for the retropad's ids. It is the only place the button
@@ -53,10 +75,17 @@ type Session struct {
 	// on Y/X/L. Written once at load, before any frame runs.
 	descs []InputDesc
 
-	keys  atomic.Value // keyMasks, RETROK codes held down, by port
-	binds atomic.Value // bindTables, each player's VK to RETROK table
-	pads  atomic.Value // padMasks, RETRO_DEVICE_ID_JOYPAD ids held down, by port
-	mouse atomic.Value // MouseState, the pointer as a core reads it
+	keys   atomic.Value // keyMasks, RETROK codes held down, by port
+	inject atomic.Value // keyMasks, keys a script holds through whole frames
+	binds  atomic.Value // bindTables, each player's VK to RETROK table
+	pads   atomic.Value // padMasks, RETRO_DEVICE_ID_JOYPAD ids held down, by port
+	mouse  atomic.Value // MouseState, the pointer as a core reads it
+
+	// kbHeld is what the core's keyboard callback was last told is down, by
+	// RETROK code. The callback is edge-triggered: a key is announced once when
+	// it goes down and once when it comes up, not its level every frame.
+	kbMu   sync.Mutex
+	kbHeld map[int]bool
 
 	// The core's own save state: retro_serialize_size, retro_serialize and
 	// retro_unserialize, the scratch buffer a state is written into, and the
@@ -115,8 +144,62 @@ type Session struct {
 	aspect  float32
 	audio   *AudioPipe
 
-	sndOnce sync.Once
-	sndDone chan struct{}
+	sndOnce    sync.Once
+	sndStarted atomic.Bool
+	sndDone    chan struct{}
+}
+
+// A core cannot be loaded a second game into while its own teardown is still
+// running: retro_init on top of a half-freed core faults inside msvcrt, which is
+// what took the window down when a player went back to the shelf and picked
+// another card. The window is handed back before the teardown ends on purpose
+// (Flycast and MAME 2010 can spend seconds in retro_unload_game), so the next
+// game waits here instead.
+var tear struct {
+	mu   sync.Mutex
+	done chan struct{} // non-nil while a core is being taken down
+}
+
+// beginTearDown marks a core as being taken down. The returned func ends the
+// mark; it must run even if the teardown panics, or no game would ever start
+// again.
+func beginTearDown() func() {
+	ch := make(chan struct{})
+	tear.mu.Lock()
+	tear.done = ch
+	tear.mu.Unlock()
+	return func() {
+		tear.mu.Lock()
+		if tear.done == ch {
+			tear.done = nil
+		}
+		tear.mu.Unlock()
+		close(ch)
+	}
+}
+
+// waitTearDown waits for the previous core to finish unloading, then lets a new
+// session start. A teardown that never comes back is reported to the app as a
+// failed launch instead of being stepped over.
+func waitTearDown(limit time.Duration) error {
+	deadline := time.Now().Add(limit)
+	for {
+		tear.mu.Lock()
+		ch := tear.done
+		tear.mu.Unlock()
+		if ch == nil {
+			return nil
+		}
+		wait := time.Until(deadline)
+		if wait <= 0 {
+			return fmt.Errorf("上一个游戏的核心还没退出，稍后再试")
+		}
+		select {
+		case <-ch:
+		case <-time.After(wait):
+			return fmt.Errorf("上一个游戏的核心还没退出，稍后再试")
+		}
+	}
 }
 
 // Aspect is how wide the picture is to be shown against its height, which on
@@ -149,6 +232,236 @@ var (
 	keepStr [][]byte
 )
 
+// coreLib is one core library, loaded and inited once for the life of the
+// process. A core that is deinitialised and inited again does not come back:
+// FBNeo faults inside retro_init — an access violation in msvcrt — the second
+// time it is asked, which is exactly what happened when a game was followed by
+// another game from the shelf. RetroArch keeps its core inited the same way; a
+// new game is retro_unload_game and then retro_load_game on the library that is
+// already up, never a second init.
+type coreLib struct {
+	path string
+	dll  uintptr
+	// ephemeral is a private copy of a core, used by one game only and thrown
+	// away when that game ends. FBNeo keeps its controller table across games:
+	// the device announcement on a second game refreshes that table while the
+	// previous game's inputs have already been freed, and the refresh faults
+	// inside the core (0xc0000005, measured 2026-11-30). A fresh copy gives every
+	// game the "first game" state, and it still announces its own buttons for
+	// this game, which a skipped announcement would not.
+	ephemeral bool
+
+	setEnv, setVideo, setAudio, setAudioBatch, setInputPoll, setInputState, setPort uintptr
+	init, loadGame, reset, run, unload, deinit, getAVInfo, getSystemInfo            uintptr
+	serSize, serialize, unserialize                                                 uintptr
+
+	mu     sync.Mutex
+	inited bool
+	// kbCb is the core's keyboard callback, registered through
+	// SET_KEYBOARD_CALLBACK. A core such as DOSBox Pure reads its keyboard only
+	// through this: it is the sole door for physical keys. It lives on the
+	// library because the core registers it at init, and a later game reuses the
+	// same library without a second init.
+	kbCb uintptr
+}
+
+var (
+	libsMu sync.Mutex
+	libs   = map[string]*coreLib{}
+)
+
+// coreLibFor is the library behind a core path. Requests for an FBNeo build get
+// a private copy per game (see coreLib.ephemeral); every other core is loaded
+// on first use and reused for the life of the process.
+func coreLibFor(corePath string) (*coreLib, error) {
+	if ephemeralCore(corePath) {
+		return ephemeralCoreLib(corePath)
+	}
+	key := strings.ToLower(filepath.Clean(corePath))
+	libsMu.Lock()
+	lib := libs[key]
+	libsMu.Unlock()
+	if lib != nil {
+		return lib, nil
+	}
+	h, err := loadLibrary(corePath)
+	if err != nil {
+		return nil, err
+	}
+	lib, err = bindCoreLib(corePath, h)
+	if err != nil {
+		return nil, err
+	}
+	libsMu.Lock()
+	libs[key] = lib
+	libsMu.Unlock()
+	return lib, nil
+}
+
+// bindCoreLib resolves the libretro entry points of a loaded library.
+func bindCoreLib(path string, h uintptr) (*coreLib, error) {
+	proc := func(name string) uintptr {
+		a, err := syscall.BytePtrFromString(name)
+		if err != nil {
+			return 0
+		}
+		r, _, _ := procGetProc.Call(h, uintptr(unsafe.Pointer(a)))
+		return r
+	}
+	lib := &coreLib{path: path, dll: h}
+	lib.setEnv = proc("retro_set_environment")
+	lib.setVideo = proc("retro_set_video_refresh")
+	lib.setAudio = proc("retro_set_audio_sample")
+	lib.setAudioBatch = proc("retro_set_audio_sample_batch")
+	lib.setInputPoll = proc("retro_set_input_poll")
+	lib.setInputState = proc("retro_set_input_state")
+	lib.setPort = proc("retro_set_controller_port_device")
+	lib.init = proc("retro_init")
+	lib.loadGame = proc("retro_load_game")
+	lib.reset = proc("retro_reset")
+	lib.run = proc("retro_run")
+	lib.unload = proc("retro_unload_game")
+	lib.deinit = proc("retro_deinit")
+	lib.getAVInfo = proc("retro_get_system_av_info")
+	lib.getSystemInfo = proc("retro_get_system_info")
+	// Save states are optional in libretro: a core that does not export these
+	// simply has none, and the panel offers no slot for it.
+	lib.serSize = proc("retro_serialize_size")
+	lib.serialize = proc("retro_serialize")
+	lib.unserialize = proc("retro_unserialize")
+	if lib.init == 0 || lib.loadGame == 0 || lib.run == 0 {
+		return nil, fmt.Errorf("不是可用的模拟核心：%s", path)
+	}
+	return lib, nil
+}
+
+// ephemeralCore reports whether this core needs a private library per game.
+// Measured 2026-11-30 on the current FBNeo build: the second retro_load_game in
+// one module succeeds, but the retro_set_controller_port_device right after it
+// faults (the core refreshes a controller table whose game-1 inputs are gone).
+// The old FBNeo build tolerated this; the new one does not, which is why the
+// previous one-init-per-process fix stopped working after the core was replaced.
+func ephemeralCore(corePath string) bool {
+	n := strings.ToLower(filepath.Base(corePath))
+	n = strings.TrimSuffix(n, ".dll")
+	n = strings.TrimSuffix(n, "_libretro")
+	return strings.HasPrefix(n, "fbneo") || strings.HasPrefix(n, "fbalpha")
+}
+
+// sessionCopySeq numbers the private copies so two games never share a file name.
+var sessionCopySeq atomic.Uint64
+
+// ephemeralCoreLib copies the core beside itself and loads that copy. The copy
+// has to live in the same cores folder: the options file and the DLL search path
+// are found relative to it, and one folder up would point at the wrong place.
+// A leftover copy from a crash is removed when it is old enough that no game can
+// still hold it.
+func ephemeralCoreLib(corePath string) (*coreLib, error) {
+	dir := filepath.Dir(corePath)
+	cleanStaleSessionCopies(dir)
+	name := fmt.Sprintf(".session-%d-%d-%s.dll", os.Getpid(), sessionCopySeq.Add(1),
+		strings.TrimSuffix(filepath.Base(corePath), ".dll"))
+	dst := filepath.Join(dir, name)
+	if err := linkOrCopy(corePath, dst); err != nil {
+		return nil, err
+	}
+	h, err := loadLibrary(dst)
+	if err != nil {
+		os.Remove(dst)
+		return nil, err
+	}
+	lib, err := bindCoreLib(dst, h)
+	if err != nil {
+		procFreeLibrary.Call(h)
+		os.Remove(dst)
+		return nil, err
+	}
+	lib.ephemeral = true
+	return lib, nil
+}
+
+// cleanStaleSessionCopies removes private copies a previous run left behind. A
+// loaded DLL cannot be deleted, so anything a live process holds is untouched.
+func cleanStaleSessionCopies(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, ".session-") || !strings.HasSuffix(name, ".dll") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if time.Since(info.ModTime()) > time.Hour {
+			os.Remove(filepath.Join(dir, name))
+		}
+	}
+}
+
+// linkOrCopy gives the core a second name on disk without duplicating its
+// bytes: a hard link is instant and the loader still treats a new path as a new
+// module, which is the whole point of the private copy. A volume that cannot
+// link (or a file system without links) falls back to a real copy.
+func linkOrCopy(src, dst string) error {
+	if err := os.Link(src, dst); err == nil {
+		return nil
+	}
+	return copyFile(src, dst)
+}
+
+// copyFile copies src to dst in one pass; a core DLL is tens of megabytes and a
+// private copy is made per game, so no whole-file buffer is kept in memory.
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	buf := make([]byte, 1<<20)
+	if _, err := io.CopyBuffer(out, in, buf); err != nil {
+		out.Close()
+		os.Remove(dst)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		os.Remove(dst)
+		return err
+	}
+	return nil
+}
+
+// ensureInited registers the frontend's callbacks and calls retro_init the first
+// time this library is used. Every later game finds it up and only loads content
+// into it, so the core is never inited on top of itself.
+func (l *coreLib) ensureInited(s *Session) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.inited {
+		return nil
+	}
+	if os.Getenv("GAMEROOM_DEBUG") != "" {
+		fmt.Fprintf(os.Stderr, "lib: init %s\n", l.path)
+	}
+	Log("核心 init %s", filepath.Base(l.path))
+	s.call(l.setEnv, syscall.NewCallback(envCallback))
+	s.call(l.setVideo, syscall.NewCallback(videoCallback))
+	s.call(l.setAudio, syscall.NewCallback(audioSampleCallback))
+	s.call(l.setAudioBatch, syscall.NewCallback(audioBatchCallback))
+	s.call(l.setInputPoll, syscall.NewCallback(func() uintptr { return 0 }))
+	s.call(l.setInputState, syscall.NewCallback(inputCallback))
+	s.call(l.init)
+	l.inited = true
+	return nil
+}
+
 // Start loads a core and its content and leaves it ready to be stepped.
 func Start(corePath, romPath, systemDir string, options ...string) (*Session, error) {
 	installExceptionFilter()
@@ -156,12 +469,28 @@ func Start(corePath, romPath, systemDir string, options ...string) (*Session, er
 		fmt.Fprintf(os.Stderr, "start: core=%q rom=%q sys=%q\n", corePath, romPath, systemDir)
 	}
 	workDir = systemDir
-	h, err := loadLibrary(corePath)
+	// A game picked while the last core is still unloading has to wait for it:
+	// retro_init inside a core that has not finished retro_deinit is the crash.
+	t0 := time.Now()
+	Log("启动 %s | %s", filepath.Base(corePath), romPath)
+	if err := waitTearDown(90 * time.Second); err != nil {
+		Log("启动中止：%v", err)
+		return nil, err
+	}
+	if waited := time.Since(t0); waited > 10*time.Millisecond {
+		Log("等待上一款游戏退出 %v", waited.Truncate(time.Millisecond))
+	}
+	lib, err := coreLibFor(corePath)
 	if err != nil {
 		return nil, err
 	}
-	s := &Session{dll: h, quit: make(chan struct{}), done: make(chan struct{}), sndDone: make(chan struct{}), fps: 60,
+	s := &Session{dll: lib.dll, path: corePath, rom: romPath, lib: lib, quit: make(chan struct{}), done: make(chan struct{}), sndDone: make(chan struct{}), fps: 60,
 		tasks: make(chan *coreTask, 16)}
+	s.setEnv, s.setVideo, s.setAudio, s.setAudioBatch = lib.setEnv, lib.setVideo, lib.setAudio, lib.setAudioBatch
+	s.setInputPoll, s.setInputState, s.setPort = lib.setInputPoll, lib.setInputState, lib.setPort
+	s.init, s.loadGame, s.reset, s.run = lib.init, lib.loadGame, lib.reset, lib.run
+	s.unload, s.deinit, s.getAVInfo, s.getSystemInfo = lib.unload, lib.deinit, lib.getAVInfo, lib.getSystemInfo
+	s.serSize, s.serialize, s.unserialize = lib.serSize, lib.serialize, lib.unserialize
 	dumpPath = os.Getenv("GAMEROOM_DUMP")
 	coreName = strings.TrimSuffix(filepath.Base(corePath), "_libretro.dll")
 	// The options saved beside the core are what RetroArch would have answered;
@@ -237,51 +566,20 @@ func Start(corePath, romPath, systemDir string, options ...string) (*Session, er
 		}
 	}
 	s.keys.Store(keyMasks{})
+	s.inject.Store(keyMasks{})
 	s.binds.Store(bindTables{})
 	s.pads.Store(padMasks{})
 	s.mouse.Store(MouseState{})
 	s.onFrame.Store(func() {})
 
-	proc := func(name string) uintptr {
-		a, err := syscall.BytePtrFromString(name)
-		if err != nil {
-			return 0
-		}
-		r, _, _ := procGetProc.Call(h, uintptr(unsafe.Pointer(a)))
-		return r
-	}
-	s.setEnv = proc("retro_set_environment")
-	s.setVideo = proc("retro_set_video_refresh")
-	s.setAudio = proc("retro_set_audio_sample")
-	s.setAudioBatch = proc("retro_set_audio_sample_batch")
-	s.setInputPoll = proc("retro_set_input_poll")
-	s.setInputState = proc("retro_set_input_state")
-	s.setPort = proc("retro_set_controller_port_device")
-	s.init = proc("retro_init")
-	s.loadGame = proc("retro_load_game")
-	s.reset = proc("retro_reset")
-	s.run = proc("retro_run")
-	s.unload = proc("retro_unload_game")
-	s.deinit = proc("retro_deinit")
-	s.getAVInfo = proc("retro_get_system_av_info")
-	s.getSystemInfo = proc("retro_get_system_info")
-	// Save states are optional in libretro: a core that does not export these
-	// simply has none, and the panel offers no slot for it.
-	s.serSize = proc("retro_serialize_size")
-	s.serialize = proc("retro_serialize")
-	s.unserialize = proc("retro_unserialize")
-	if s.init == 0 || s.loadGame == 0 || s.run == 0 {
-		return nil, fmt.Errorf("不是可用的模拟核心：%s", corePath)
-	}
-
 	active = s
-	s.call(s.setEnv, syscall.NewCallback(envCallback))
-	s.call(s.setVideo, syscall.NewCallback(videoCallback))
-	s.call(s.setAudio, syscall.NewCallback(audioSampleCallback))
-	s.call(s.setAudioBatch, syscall.NewCallback(audioBatchCallback))
-	s.call(s.setInputPoll, syscall.NewCallback(func() uintptr { return 0 }))
-	s.call(s.setInputState, syscall.NewCallback(inputCallback))
-	s.call(s.init)
+	// The callbacks are registered once per library, at its one and only init:
+	// they read the current game through active, so a second game on the same
+	// core is the same library with a new session behind those callbacks.
+	if err := lib.ensureInited(s); err != nil {
+		s.dropLib()
+		return nil, err
+	}
 
 	// A core does not open a rom with fopen of its own: it goes through
 	// libretro-common, which takes the path as UTF-8 and turns it into a wide
@@ -303,8 +601,8 @@ func Start(corePath, romPath, systemDir string, options ...string) (*Session, er
 	if s.getSystemInfo != 0 {
 		s.call(s.getSystemInfo, uintptr(unsafe.Pointer(&si)))
 		if os.Getenv("GAMEROOM_DEBUG") != "" {
-			fmt.Fprintf(os.Stderr, "core info name=%q exts=%q needFullPath=%v blockExtract=%v\n",
-				cString(si.name), cString(si.validExts), si.needFullPath, si.blockExtract)
+			fmt.Fprintf(os.Stderr, "core info name=%q version=%q exts=%q needFullPath=%v blockExtract=%v\n",
+				cString(si.name), cString(si.version), cString(si.validExts), si.needFullPath, si.blockExtract)
 		}
 	}
 
@@ -352,13 +650,20 @@ func Start(corePath, romPath, systemDir string, options ...string) (*Session, er
 		return ok != 0
 	}
 
+	if os.Getenv("GAMEROOM_DEBUG") != "" {
+		fmt.Fprintf(os.Stderr, "start: load begin path=%q data=%d\n", loadPath, len(romData))
+	}
 	loaded := attempt(loadPath, romData)
 	if !loaded {
 		// Same path, the system's spelling of it: the cores that open with
 		// fopen never see the UTF-8 one as a file.
 		loaded = attempt(string(ansiBytes(loadPath)), romData)
 	}
+	if os.Getenv("GAMEROOM_DEBUG") != "" {
+		fmt.Fprintf(os.Stderr, "start: load_game=%v\n", loaded)
+	}
 	if !loaded {
+		s.dropLib()
 		return nil, fmt.Errorf("这个核心打不开这个游戏：%s", romPath)
 	}
 	// The core has its framebuffer ready and asks the frontend to build its own
@@ -388,10 +693,16 @@ func Start(corePath, romPath, systemDir string, options ...string) (*Session, er
 	}
 	// RetroArch announces a joypad on both ports before it steps a core;
 	// without that some cores keep their input, and their front end, unset.
+	// A keyboard machine (DOSBox Pure) does not read RETRO_DEVICE_KEYBOARD at
+	// all: its keys arrive through SET_KEYBOARD_CALLBACK below, so the ports
+	// stay joypads and its mouse keeps answering through RETRO_DEVICE_MOUSE.
 	if s.setPort != 0 {
 		for port := uintptr(0); port < 2; port++ {
-			s.call(s.setPort, port, DeviceJoypad)
+			s.call(s.setPort, port, uintptr(DeviceJoypad))
 		}
+	}
+	if os.Getenv("GAMEROOM_DEBUG") != "" {
+		fmt.Fprintf(os.Stderr, "start: ports set\n")
 	}
 
 	// retro_system_av_info is one retro_game_geometry — five words, the last of
@@ -421,6 +732,9 @@ func Start(corePath, romPath, systemDir string, options ...string) (*Session, er
 		}
 	}
 	s.audio = NewAudioPipe(int(s.sample))
+	if os.Getenv("GAMEROOM_DEBUG") != "" {
+		fmt.Fprintf(os.Stderr, "start: av fps=%.3f sample=%.0f aspect=%.3f\n", s.fps, s.sample, s.aspect)
+	}
 	// Loading is done, and the context is handed back before the first frame.
 	// A core that draws through threads of its own (Dolphin) shares our objects
 	// while loading; it can only do that while the context is current nowhere,
@@ -449,12 +763,18 @@ func waitUntil(t time.Time) {
 // Run steps the core until Close. Frames are published as they come.
 func (s *Session) Run() {
 	defer close(s.done)
+	s.ran.Store(true)
 	procTimeBeginPeriod.Call(1)
 	// OpenGL is bound to a thread, and the cores call it straight from here.
 	// A goroutine that migrates to another thread leaves its context behind,
 	// so this one stays where it is for the whole game.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
+	// The core is taken down here as well, on the thread that stepped it: a
+	// teardown on a foreign thread would free buffers a context on this one owns.
+	// done is closed only after that, so "the run is over" and "the core is
+	// unloaded" are the same moment to whoever waits on it.
+	defer s.finish()
 	glUseCurrent()
 	period := time.Duration(float64(time.Second) / s.fps)
 	// Wake-up jitter is trimmed frame by frame: the overshoot measured on the
@@ -563,7 +883,90 @@ func (s *Session) Run() {
 	}
 }
 
-// SetKeyBinds is one player's keyboard, as virtual-key codes to RETROK codes.
+// DiskCount is how many images the core says it can swap, or 0 when it has no
+// disk control.
+func (s *Session) DiskCount() int {
+	if s.disk == nil || s.disk.getNum == 0 {
+		return 0
+	}
+	r, _, _ := syscall.SyscallN(s.disk.getNum)
+	return int(r)
+}
+
+// MountDisk puts path in the core's swap slot index. NPC98 has one swap slot
+// wired to its second floppy (drive 1): the first disk is the boot disk, and
+// this second one can be inserted after the machine is already running.
+func (s *Session) MountDisk(index int, path string) bool {
+	if s.disk == nil || s.disk.replace == 0 || s.disk.setImage == 0 {
+		return false
+	}
+	if st, err := os.Stat(path); err != nil || st.IsDir() {
+		return false
+	}
+	ok := false
+	// The swap changes the drive table the core's own thread reads while it
+	// steps; it goes through Do so it lands between two frames, not in the
+	// middle of a BIOS transfer.
+	err := s.Do(func() error {
+		ok = s.mountDiskNow(index, path)
+		return nil
+	})
+	return err == nil && ok
+}
+
+// MountDiskNow does the same swap, but on the core's own thread before Run has
+// started. It exists for a disk the machine must see while its BIOS is still
+// probing: the caller is the goroutine that just loaded the core, so there is
+// no other thread to move the call to. Calling it after Run has begun is a
+// deadlock — use MountDisk there.
+func (s *Session) MountDiskNow(index int, path string) bool {
+	return s.mountDiskNow(index, path)
+}
+
+// mountDiskNow does the swap on the core's thread.
+func (s *Session) mountDiskNow(index int, path string) bool {
+	if s.disk == nil || s.disk.replace == 0 || s.disk.setImage == 0 {
+		return false
+	}
+	b := append([]byte(path), 0)
+	var gi struct {
+		path *byte
+		data unsafe.Pointer
+		size uint64
+		meta *byte
+	}
+	gi.path = &b[0]
+	// Eject, point the slot at the new file, insert it again: the order the
+	// libretro disk-control contract asks a frontend to use.
+	if s.disk.setEject != 0 {
+		syscall.SyscallN(s.disk.setEject, 1)
+	}
+	r, _, _ := syscall.SyscallN(s.disk.replace, uintptr(index), uintptr(unsafe.Pointer(&gi)))
+	if r == 0 {
+		return false
+	}
+	r, _, _ = syscall.SyscallN(s.disk.setImage, uintptr(index))
+	if s.disk.setEject != 0 {
+		syscall.SyscallN(s.disk.setEject, 0)
+	}
+	return r != 0
+}
+
+// TapKey holds a RETROK key for a little longer than one frame, then lets it
+// go. The frame loop replaces the held set with the desktop keyboard every
+// frame, so the press is parked in inject and merged there; writing keys
+// directly would be overwritten before the core polled them.
+func (s *Session) TapKey(retrok int) {
+	if retrok == 0 {
+		return
+	}
+	s.inject.Store(keyMasks{0: {retrok: true}})
+	// Two frames at 60 Hz, with room for a core that runs slower.
+	time.Sleep(60 * time.Millisecond)
+	s.inject.Store(keyMasks{})
+	time.Sleep(60 * time.Millisecond)
+}
+
 // The port says whose keyboard it is: a key both players bind appears in both
 // tables instead of one replacing the other. It takes effect on the next frame:
 // a binding changed while a game runs is read by the very next poll.
@@ -580,6 +983,18 @@ func (s *Session) SetKeyBinds(port int, m map[int]int) {
 // keyboard has no such key. The app builds its binding table with it.
 func RetroKey(vk int) int { return keyMap[vk] }
 
+// DesktopKeys is the machine's own keyboard as a binding table: virtual-key
+// codes to RETROK codes, the whole of what a DOS or PC-98 game expects instead
+// of a pad. It is a copy, so the app can hand it to SetKeyBinds without touching
+// the one table the core reads.
+func DesktopKeys() map[int]int {
+	m := make(map[int]int, len(keyMap))
+	for vk, rk := range keyMap {
+		m[vk] = rk
+	}
+	return m
+}
+
 // SetKeys takes the keyboard keys held down, by port, as retrok codes. A change
 // of state is logged so a menu that moves twice can be told apart: two presses
 // here, or one press the core read on two frames.
@@ -595,6 +1010,67 @@ func (s *Session) SetKeys(keys keyMasks) {
 		}
 	}
 	s.keys.Store(keys)
+	// A core that registered a keyboard callback takes typing as events, not as
+	// levels: it has to be told the edge itself, because four frames of a held
+	// key would otherwise be four letters.
+	s.pressKeyboard(keys[0])
+}
+
+// pressKeyboard hands the physical keyboard's edges to a core that asked for
+// them with SET_KEYBOARD_CALLBACK — DOSBox Pure is one, and its keyboard is
+// unreadable without this. The pressed set is the first player's keys; the
+// callback itself is the core's, not a port's.
+func (s *Session) pressKeyboard(held map[int]bool) {
+	cb := s.lib.kbCb
+	if cb == 0 {
+		return
+	}
+	s.kbMu.Lock()
+	defer s.kbMu.Unlock()
+	if s.kbHeld == nil {
+		s.kbHeld = map[int]bool{}
+	}
+	for k, v := range held {
+		if !v || s.kbHeld[k] {
+			continue
+		}
+		s.kbHeld[k] = true
+		keyEvent(cb, true, k)
+	}
+	for k := range s.kbHeld {
+		if held[k] {
+			continue
+		}
+		delete(s.kbHeld, k)
+		keyEvent(cb, false, k)
+	}
+}
+
+// keyEvent calls a core's keyboard callback for one key edge. The character is
+// left 0: a core such as DOSBox Pure maps the key code to the guest's own scan
+// code, and the launcher has no layout table to give a better character.
+func keyEvent(cb uintptr, down bool, retrok int) {
+	var d uintptr
+	if down {
+		d = 1
+	}
+	syscall.SyscallN(cb, d, uintptr(retrok), 0, keyMods())
+}
+
+// keyMods is the lock state a core expects beside a key: Caps Lock, Num Lock
+// and Scroll Lock, which DOSBox Pure passes to the guest's keyboard LEDs.
+func keyMods() uintptr {
+	var m uintptr
+	if st, _, _ := procGetKey.Call(0x14); st&1 != 0 { // VK_CAPITAL
+		m |= 0x20 // RETROKMOD_CAPSLOCK
+	}
+	if st, _, _ := procGetKey.Call(0x90); st&1 != 0 { // VK_NUMLOCK
+		m |= 0x10 // RETROKMOD_NUMLOCK
+	}
+	if st, _, _ := procGetKey.Call(0x91); st&1 != 0 { // VK_SCROLL
+		m |= 0x40 // RETROKMOD_SCROLLOCK
+	}
+	return m
 }
 
 // SetPads takes every port's gamepad buttons held down, as
@@ -606,11 +1082,35 @@ func (s *Session) SetPads(pads padMasks) { s.pads.Store(pads) }
 // SetPad is the one-player form of SetPads.
 func (s *Session) SetPad(pads map[int]bool) { s.SetPads(padMasks{0: pads}) }
 
+// Size is the picture the core is drawing, in its own pixels.
+func (s *Session) Size() (int, int) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.w, s.h
+}
+
 // Frame is the last picture the core drew, owned by the session.
 func (s *Session) Frame() *image.RGBA {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.frame
+}
+
+// Snapshot is a copy of the last picture the core drew, taken under the lock
+// that guards the frame: the buffer the core draws into is reused by the next
+// frame, so a caller that keeps the picture — a cover, say — must own a copy
+// rather than the session's frame. It is the core's own output, after the spin
+// the core asked for; no shader or filter has touched it.
+func (s *Session) Snapshot() *image.RGBA {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.frame == nil {
+		return nil
+	}
+	b := s.frame.Bounds()
+	dst := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	copy(dst.Pix, s.frame.Pix)
+	return dst
 }
 
 // Frames is how many pictures the core has drawn, so the app can tell a new
@@ -762,38 +1262,86 @@ func (s *Session) Step() { s.stepOnce.Store(true) }
 
 // Close ends the game and lets the core free what it held.
 //
-// The teardown is not allowed to hold the window: Flycast and MAME 2010 can
-// spend tens of seconds in retro_unload_game (a Dreamcast game waiting on its
+// The window is handed back before the teardown is over: Flycast and MAME 2010
+// can spend tens of seconds in retro_unload_game (a Dreamcast game waiting on its
 // own threads), and the launcher used to sit on that call with the library
-// hidden behind a black page. It runs on its own goroutine now, and after a
-// few seconds the window is handed back regardless — a stuck core leaks its
-// thread instead of freezing the app.
+// hidden behind a black page. A core that is still exiting does not block the
+// shelf — but the next game waits for it in Start, because stepping a new game
+// into a core that has not finished freeing itself is a fault inside msvcrt.
 func (s *Session) Close() {
 	if !atomic.CompareAndSwapInt32(&s.closed, 0, 1) {
 		return
 	}
 	close(s.quit)
-	finished := make(chan struct{})
-	go func() {
-		defer close(finished)
-		<-s.done
+	if !s.ran.Load() {
+		// A game that never got to step is taken down here, where the window's
+		// thread still owns everything the load made.
+		s.finish()
+		return
+	}
+	t0 := time.Now()
+	select {
+	case <-s.done:
+	case <-time.After(4 * time.Second):
+		if os.Getenv("GAMEROOM_DEBUG") != "" {
+			fmt.Fprintf(os.Stderr, "close: core still exiting after %v, the next game waits for it\n", time.Since(t0))
+		}
+	}
+	if active == s {
+		active = nil
+	}
+}
+
+// finish is the one teardown a session gets: the sound is stopped, the game
+// unloaded and the core deinitialised, with a mark held so no new session starts
+// inside it. It runs on the thread that stepped the core when one did, and on
+// the caller's thread for a game that failed before it could run.
+func (s *Session) finish() {
+	s.finOnce.Do(func() {
+		t0 := time.Now()
+		Log("关闭 %s | %s begin", filepath.Base(s.path), s.rom)
+		endTearDown := beginTearDown()
+		defer endTearDown()
 		if s.audio != nil {
 			s.audio.close()
 		}
-		s.call(s.unload)
-		s.call(s.deinit)
-	}()
-	select {
-	case <-finished:
-	case <-time.After(4 * time.Second):
-		if os.Getenv("GAMEROOM_DEBUG") != "" {
-			fmt.Fprintf(os.Stderr, "close: core did not return in 4s, leaving it\n")
+		// The sound loop reads from the pipe and writes to waveOut; it has to be
+		// out of the output before the core frees the samples it hands over.
+		if s.sndStarted.Load() {
+			select {
+			case <-s.sndDone:
+			case <-time.After(2 * time.Second):
+				if os.Getenv("GAMEROOM_DEBUG") != "" {
+					fmt.Fprintln(os.Stderr, "close: sound loop did not stop in 2s")
+				}
+			}
 		}
-	}
-	// The library stays loaded: a core that is unloaded and loaded again in the
-	// same process does not always come back, and a game may well be followed
-	// by another one on the same core.
-	active = nil
+		if s.unload != 0 {
+			s.call(s.unload)
+		}
+		// A private copy of a core belongs to this game alone: deinit it, drop the
+		// library and delete the file. A shared library is deliberately left up —
+		// deinit followed by init in one module is what faulted inside msvcrt.
+		if s.lib != nil && s.lib.ephemeral {
+			if s.deinit != 0 {
+				s.call(s.deinit)
+			}
+			s.lib.inited = false
+			procFreeLibrary.Call(s.lib.dll)
+			if err := os.Remove(s.lib.path); err != nil {
+				Log("核心副本删除失败 %s：%v", filepath.Base(s.lib.path), err)
+			}
+			Log("核心副本释放 %s", filepath.Base(s.lib.path))
+			s.lib = nil
+		}
+		if active == s {
+			active = nil
+		}
+		if os.Getenv("GAMEROOM_DEBUG") != "" {
+			fmt.Fprintf(os.Stderr, "close: teardown done in %v\n", time.Since(t0))
+		}
+		Log("关闭 %s done %v", filepath.Base(s.path), time.Since(t0).Truncate(time.Microsecond))
+	})
 }
 
 func (s *Session) call(fn uintptr, args ...uintptr) uintptr {
@@ -801,8 +1349,28 @@ func (s *Session) call(fn uintptr, args ...uintptr) uintptr {
 	return r
 }
 
+// dropLib takes down a private copy that never got to run a game — the load
+// failed or the core refused the content — so there is nothing to unload, only
+// the library itself to put down.
+func (s *Session) dropLib() {
+	if s.lib == nil || !s.lib.ephemeral {
+		return
+	}
+	if s.lib.inited && s.deinit != 0 {
+		s.call(s.deinit)
+	}
+	s.lib.inited = false
+	procFreeLibrary.Call(s.lib.dll)
+	os.Remove(s.lib.path)
+	if active == s {
+		active = nil
+	}
+	s.lib = nil
+}
+
 var (
 	procGetAsyncKey = syscall.NewLazyDLL("user32.dll").NewProc("GetAsyncKeyState")
+	procGetKey      = syscall.NewLazyDLL("user32.dll").NewProc("GetKeyState")
 )
 
 // keyMap is the keyboard a DOS game expects: letters, digits, the punctuation
@@ -824,7 +1392,17 @@ func init() {
 		0x2E: 127, 0x24: 278, 0x23: 279, 0x21: 280, 0x22: 281, 0x2D: 277,
 		0xBA: 59, 0xBB: 61, 0xBC: 44, 0xBD: 45, 0xBE: 46, 0xBF: 47,
 		0xC0: 96, 0xDB: 91, 0xDC: 92, 0xDD: 93, 0xDE: 39,
-		0x10: 304, 0x11: 306, 0x12: 308, // shift, ctrl, alt
+		// The left and right modifiers have virtual-key codes of their own:
+		// a game that reads Ctrl+key has to get the Ctrl that was pressed,
+		// and both at once is not one.
+		0xA0: 304, 0xA1: 303, // left/right shift
+		0xA2: 306, 0xA3: 305, // left/right ctrl
+		0xA4: 308, 0xA5: 307, // left/right alt
+		0x14: 301, 0x90: 300, 0x91: 302, // caps, num, scroll lock
+		0x13: 19, 0x2C: 316, 0xE2: 323, // pause, print, the extra key
+		0x60: 256, 0x61: 257, 0x62: 258, 0x63: 259, 0x64: 260, // keypad 0-4
+		0x65: 261, 0x66: 262, 0x67: 263, 0x68: 264, 0x69: 265, // keypad 5-9
+		0x6A: 268, 0x6B: 270, 0x6D: 269, 0x6E: 266, 0x6F: 267, // keypad * + - . /
 	} {
 		keyMap[vk] = rk
 	}
@@ -860,7 +1438,25 @@ func pollKeys() keyMasks {
 			down[vk] = st&0x8000 != 0
 		}
 	}
-	return keysHeld(tables, down)
+	held := keysHeld(tables, down)
+	if active != nil {
+		if inj, ok := active.inject.Load().(keyMasks); ok {
+			for port, keys := range inj {
+				if len(keys) > 0 && os.Getenv("GAMEROOM_INPUT_LOG") != "" {
+					fmt.Fprintf(os.Stderr, "inject: port=%d keys=%v\n", port, keys)
+				}
+				if held[port] == nil {
+					held[port] = map[int]bool{}
+				}
+				for k, v := range keys {
+					if v {
+						held[port][k] = true
+					}
+				}
+			}
+		}
+	}
+	return held
 }
 
 // keysHeld is the keyboard each port reads: one table per player, and which
@@ -885,6 +1481,7 @@ func keysHeld(tables bindTables, down map[int]bool) keyMasks {
 
 var (
 	procLoadLibrary         = syscall.NewLazyDLL("kernel32.dll").NewProc("LoadLibraryW")
+	procFreeLibrary         = syscall.NewLazyDLL("kernel32.dll").NewProc("FreeLibrary")
 	procGetProc             = syscall.NewLazyDLL("kernel32.dll").NewProc("GetProcAddress")
 	procSetDllDir           = syscall.NewLazyDLL("kernel32.dll").NewProc("SetDllDirectoryW")
 	procWideCharToMultiByte = syscall.NewLazyDLL("kernel32.dll").NewProc("WideCharToMultiByte")
@@ -993,6 +1590,26 @@ func envCallback(cmd, data uintptr) uintptr {
 			active.descs = descs
 		}
 		return 1
+	case 12: // SET_KEYBOARD_CALLBACK: a core that takes keys as events, not levels
+		// DOSBox Pure reads its keyboard only through this callback — polling
+		// RETRO_DEVICE_KEYBOARD gives it nothing but the release check. The
+		// callback belongs to the library: the core registers it once at init,
+		// and a later game reuses the same library without a second init.
+		if data != 0 {
+			active.lib.kbCb = *(*uintptr)(ptr(data))
+			return 1
+		}
+		return 0
+	case 13: // SET_DISK_CONTROL_INTERFACE: the core's own disk-swap table
+		// NPC98 keeps this for its second floppy drive. The table is copied out
+		// here so a second disk can be put in after the machine has booted — the
+		// BIOS would otherwise boot the first floppy it finds and never reach the
+		// hard disk.
+		if data != 0 {
+			active.disk = (*retroDiskControl)(ptr(data))
+			return 1
+		}
+		return 0
 	case 9, 30, 31: // system, core assets, save directory
 		if data != 0 {
 			putStr(ptr(data), workDir)
@@ -1323,7 +1940,7 @@ func findOptionsByKeys(raDir, name string) []byte {
 		return nil
 	}
 	var best []byte
-	bestScore := 2
+	bestScore := 0
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
@@ -1336,7 +1953,14 @@ func findOptionsByKeys(raDir, name string) []byte {
 		score := 0
 		for _, line := range strings.Split(string(data), "\n") {
 			k, _, ok := strings.Cut(line, " = ")
-			if ok && strings.HasPrefix(strings.TrimSpace(k), name+"_") {
+			if !ok {
+				continue
+			}
+			k = strings.TrimSpace(k)
+			// RetroArch's own option files spell the prefix with a dash
+			// (fbneo-allow-patched-romsets), while the MAME cores use an
+			// underscore; both name the core's keys.
+			if strings.HasPrefix(k, name+"_") || strings.HasPrefix(k, name+"-") {
 				score++
 			}
 		}

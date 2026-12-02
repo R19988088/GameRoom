@@ -167,29 +167,48 @@ func Rescan(db *sql.DB, root string) (int, error) {
 	// rom/SEGA and rom/3DO here are junctions onto an older install, so WalkDir
 	// reports those three as files and never looks inside — which is how a zip
 	// dropped into rom/arc stayed invisible.
+	//
+	// Every entry is checked by name first: a folder of 24,000 cover PNGs under
+	// rom/ps costs one directory read and no stat at all, and a rom that this
+	// platform does not take never reaches the disk. Links are resolved only
+	// where the directory entry says it is one, so an ordinary folder does not
+	// pay for EvalSymlinks.
 	var walk func(platform, dir, at string) error
 	seen := map[string]bool{}
 	walk = func(platform, dir, at string) error {
-		if real, err := filepath.EvalSymlinks(at); err == nil {
-			if seen[real] {
-				return nil
-			}
-			seen[real] = true
-		}
 		entries, err := os.ReadDir(at)
 		if err != nil {
 			return nil
 		}
 		for _, e := range entries {
 			path := filepath.Join(at, e.Name())
-			info, err := os.Stat(path)
-			if err != nil {
-				continue
+			if e.Type()&os.ModeSymlink != 0 {
+				// A junction onto another install: follow it once, and not again
+				// when the tree leads back to the same real folder.
+				if info, err := os.Stat(path); err == nil && info.IsDir() {
+					real, err := filepath.EvalSymlinks(path)
+					if err != nil || seen[real] {
+						continue
+					}
+					seen[real] = true
+					if err := walk(platform, dir, path); err != nil {
+						return err
+					}
+					continue
+				}
 			}
-			if info.IsDir() {
+			if e.IsDir() {
 				if err := walk(platform, dir, path); err != nil {
 					return err
 				}
+				continue
+			}
+			ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(e.Name()), "."))
+			if !extsOf[platform][ext] {
+				continue
+			}
+			info, err := e.Info()
+			if err != nil || info.IsDir() || info.Size() == 0 {
 				continue
 			}
 			if err := each(platform, dir, path, info.Size()); err != nil {

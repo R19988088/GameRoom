@@ -52,9 +52,11 @@ CREATE TABLE IF NOT EXISTS game (
 	menu         TEXT NOT NULL DEFAULT '',
 	title        TEXT NOT NULL,
 	name         TEXT NOT NULL DEFAULT '',
+	alt          TEXT NOT NULL DEFAULT '',
 	rom_path     TEXT NOT NULL,
 	size         INTEGER NOT NULL DEFAULT 0,
 	cover        TEXT NOT NULL DEFAULT '',
+	boxart       TEXT NOT NULL DEFAULT '',
 	year         INTEGER NOT NULL DEFAULT 0,
 	publisher    TEXT NOT NULL DEFAULT '',
 	genre        TEXT NOT NULL DEFAULT '',
@@ -135,6 +137,14 @@ func Open(path string) (*sql.DB, error) {
 			return nil, fmt.Errorf("add name: %w", err)
 		}
 	}
+	// 别名 came with the multi-language search: the English or Japanese name a
+	// game is also known by, kept beside the title the card shows.
+	if !hasColumn(db, "game", "alt") {
+		if _, err := db.Exec(`ALTER TABLE game ADD COLUMN alt TEXT NOT NULL DEFAULT ''`); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("add alt: %w", err)
+		}
+	}
 	// 改版 by hand: the card a dump is filed under, and whether it keeps a card
 	// of its own. Both came with the version picker's second round.
 	if !hasColumn(db, "game", "family") {
@@ -154,6 +164,14 @@ func Open(path string) (*sql.DB, error) {
 		if _, err := db.Exec(`ALTER TABLE game ADD COLUMN ips TEXT NOT NULL DEFAULT ''`); err != nil {
 			db.Close()
 			return nil, fmt.Errorf("add ips: %w", err)
+		}
+	}
+	// 封面 beside 标题画面: DOS&PC98 kept only the title shot when the shelf was
+	// imported, and SimUI's box covers are a second picture, not a replacement.
+	if !hasColumn(db, "game", "boxart") {
+		if _, err := db.Exec(`ALTER TABLE game ADD COLUMN boxart TEXT NOT NULL DEFAULT ''`); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("add boxart: %w", err)
 		}
 	}
 	return db, nil
@@ -224,6 +242,13 @@ func Imported(db *sql.DB) bool {
 // SetCover records a game's cover, relative to 数据/.
 func SetCover(db *sql.DB, gameID int, cover string) error {
 	_, err := db.Exec(`UPDATE game SET cover = ? WHERE id = ?`, cover, gameID)
+	return err
+}
+
+// SetBoxArt records a game's box cover, relative to 数据/, beside the title
+// screen SetCover holds for a DOS&PC98 card.
+func SetBoxArt(db *sql.DB, gameID int, boxart string) error {
+	_, err := db.Exec(`UPDATE game SET boxart = ? WHERE id = ?`, boxart, gameID)
 	return err
 }
 
@@ -366,7 +391,7 @@ func Load(db *sql.DB) (*Library, error) {
 	// The menu table is not read any more: split.go derives each shelf's
 	// menus from the games, so a shelf's chips follow one fixed standard.
 
-	grows, err := db.Query(`SELECT id, platform_key, menu, title, name, rom_path, size, cover, year,
+	grows, err := db.Query(`SELECT id, platform_key, menu, title, name, alt, rom_path, size, cover, boxart, year,
 		publisher, genre, region, favorite, core, sim_id, board, family, solo, ips
 		FROM game ORDER BY favorite DESC, title`)
 	if err != nil {
@@ -374,8 +399,8 @@ func Load(db *sql.DB) (*Library, error) {
 	}
 	for grows.Next() {
 		var g Game
-		if err := grows.Scan(&g.ID, &g.PlatformKey, &g.Menu, &g.Title, &g.Name, &g.RomPath, &g.Size,
-			&g.Cover, &g.Year, &g.Publisher, &g.Genre, &g.Region, &g.Favorite,
+		if err := grows.Scan(&g.ID, &g.PlatformKey, &g.Menu, &g.Title, &g.Name, &g.Alt, &g.RomPath, &g.Size,
+			&g.Cover, &g.BoxArt, &g.Year, &g.Publisher, &g.Genre, &g.Region, &g.Favorite,
 			&g.Core, &g.SimID, &g.Board, &g.Family, &g.Solo, &g.IPS); err != nil {
 			grows.Close()
 			return nil, err

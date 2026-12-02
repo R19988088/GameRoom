@@ -4,31 +4,18 @@ import (
 	"math"
 	"sync"
 	"time"
-
-	"github.com/R19988088/GameRoom/internal/core"
 )
 
-// A rewind is a row of states: the machine as it was, one capture every segment
-// of the game, the newest at the end. The timeline is measured in tenths of a
-// second, not in frames — a capture is 100ms of play (200ms, 300ms when the core
-// is too big to be caught up with that often) — so the row reads the same however
-// fast the machine runs. What is kept is bounded by bytes as well, so a heavy
-// core is never asked to hold a gigabyte of DMA.
+// A rewind is a row of checkpoints: the machine as it was at each moment the
+// player asked for one. Nothing is captured by the clock — a MAME state is tens
+// of megabytes and writing one stops the core for tens of milliseconds — so the
+// row costs nothing while the game runs and grows only when the panel is open
+// and the player presses "记一格". What is kept is bounded by bytes, so a heavy
+// core holds a few checkpoints rather than a gigabyte.
 const (
 	rewindBytes      = 128 << 20
-	rewindSpan       = 2 * time.Second
-	rewindSegment    = 100 * time.Millisecond
-	rewindCostBudget = 2 * time.Millisecond
 	rewindMaxEntries = 240
-	// A core whose state is expensive still deserves a row long enough to step
-	// through: ten segments of history, as far as the byte budget allows.
-	rewindMinEntries = 10
-	// Past these, a row would cost the game more than it gives back: a state
-	// that takes a fifth of a second to write stops the machine visibly, and
-	// one over half the byte budget leaves a row of two. Those cores still get
-	// the nine save slots — the timeline is what is left out, not saving.
-	rewindCostCeiling = 300 * time.Millisecond
-	rewindMaxState    = rewindBytes / 2
+	rewindMaxState   = rewindBytes / 2
 )
 
 // rewindEntry is one captured state and the frame it was taken on.
@@ -37,69 +24,25 @@ type rewindEntry struct {
 	Data  []byte
 }
 
-// rewindPlan says how a core's states fit into the row: one capture every step
-// frames and max of them — about two seconds of history, cut into segments of
-// 100ms. A state that costs more than the budget cannot be taken that often, so
-// the segment grows to the next tenth of a second rather than to whatever the
-// cost works out to: the timeline always reads in round hundreds of
-// milliseconds, and a PlayStation, whose state takes 10–15ms to write, steps back
-// 200ms at a time instead of 133. When a state is so big that two seconds would
-// be two captures, the row still keeps rewindMinEntries of them if the byte
-// budget allows, so a heavy core has a timeline instead of a single step.
-func rewindPlan(size int, fps float64, cost time.Duration) (step, max int) {
-	if size <= 0 {
-		return 0, 0
+// checkpointMax is how many states of this size the byte budget keeps. A state
+// over half the budget leaves room for one at most; the panel says so and still
+// offers the save slots.
+func checkpointMax(size int) int {
+	if size <= 0 || size > rewindMaxState {
+		return 0
 	}
-	// A state that is enormous, or slow to be written, cannot fill a row that
-	// anyone would step through: the whole row would be two snapshots, and each
-	// one stops the machine. No row at all is the honest answer; saving still
-	// works through the panel.
-	if size > rewindMaxState || cost > rewindCostCeiling {
-		return 0, 0
-	}
-	if fps <= 0 {
-		fps = 60
-	}
-	// One segment is this many frames of this machine: 6 at 60fps, 5 at 50.
-	seg := int(math.Round(fps * rewindSegment.Seconds()))
-	if seg < 1 {
-		seg = 1
-	}
-	step = seg
-	if cost > rewindCostBudget {
-		if byCost := int(math.Ceil(float64(cost) / float64(rewindCostBudget))); byCost > step {
-			// Round up to whole segments, so every step of the timeline is a
-			// round tenth of a second.
-			step = int(math.Ceil(float64(byCost)/float64(seg))) * seg
-		}
-	}
-	span := int(rewindSpan.Seconds() * fps)
-	if span <= 0 {
-		span = 60
-	}
-	max = span / step
-	// A core that is slow to be caught (Citra, a Dreamcast) would otherwise keep
-	// two captures and call it a timeline. Ten is the floor; the byte budget below
-	// is what actually stops the row from growing when a state is enormous.
-	if max < rewindMinEntries {
-		max = rewindMinEntries
-	}
-	if byBytes := int(rewindBytes / int64(size)); byBytes < max {
-		max = byBytes
+	max := int(rewindBytes / int64(size))
+	if max < 1 {
+		return 0
 	}
 	if max > rewindMaxEntries {
 		max = rewindMaxEntries
 	}
-	if max < 2 {
-		// Two snapshots a second apart are not a timeline; the plan answers
-		// "none" and the panel says why.
-		return 0, 0
-	}
-	return step, max
+	return max
 }
 
-// rewind is the row the panel steps back through. The core's own thread adds to
-// it after every stepped frame; the window's thread reads it while the panel is
+// rewind is the row the panel steps back through. The panel adds to it when the
+// player asks for a checkpoint; the window's thread reads it while the panel is
 // open, which is why it carries a lock of its own.
 type rewind struct {
 	mu      sync.Mutex
@@ -243,64 +186,56 @@ func (r *rewind) forward() (rewindEntry, bool) {
 	return r.entries[r.idx], true
 }
 
-// captureRewind keeps the row. It runs on the core's own thread, right after a
-// frame — the one moment the core's state is whole — and the first capture also
-// pays for the measurement: what a state costs decides how often one is taken.
-func (a *App) captureRewind(s *core.Session) {
+// captureCheckpoint files the machine as it is now. It runs only when the panel
+// is open and the player asks for a point — the core is paused there, so the
+// state write costs the player nothing. No clock drives it: a MAME state is tens
+// of megabytes, and writing one every few frames is what made the heavy cores
+// stutter.
+func (a *App) captureCheckpoint() {
+	s := a.core
 	if s == nil {
 		return
 	}
 	r := &a.rew
-	n := s.Frames()
+	if !s.CanState() {
+		r.mu.Lock()
+		r.note = "这个核心不能存档"
+		r.mu.Unlock()
+		return
+	}
+	frame := s.Frames()
 	r.mu.Lock()
-	if r.frozen {
-		r.mu.Unlock()
-		return
-	}
-	if r.planned && (r.step <= 0 || n-r.last < r.step) {
-		r.mu.Unlock()
-		return
-	}
-	// Before the first snapshot, the core's own declaration says whether a row
-	// is possible at all: a hundred-megabyte state would be paid for once and
-	// then never kept, so it is not even written. Dolphin is the case here.
-	if !r.planned {
-		if sz := s.StateSizeNow(); sz > rewindMaxState {
-			r.planned, r.step, r.max = true, 0, 0
-			r.note = "这个核心一份存档太大，时间轴没有开；存档面板照旧可用"
+	for _, e := range r.entries {
+		if e.Frame == frame {
 			r.mu.Unlock()
 			return
 		}
 	}
-	r.last = n
 	r.mu.Unlock()
 
 	start := time.Now()
-	data, err := s.SaveStateNow()
+	data, err := s.SaveState()
 	cost := time.Since(start)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err != nil {
-		// A core that answered 0 has no state to give: the panel says so instead
-		// of offering a row that can never be filled.
-		r.step, r.max, r.planned, r.note, r.noState = 0, 0, true, err.Error(), true
+		r.note = err.Error()
 		return
 	}
-	if !r.planned || cost > 2*rewindCostBudget {
-		step, max := rewindPlan(len(data), s.FPS(), cost)
-		r.step, r.max, r.fps = step, max, s.FPS()
-	}
-	r.planned = true
-	if r.step == 0 || r.max == 0 {
-		// The plan measured the state and refused it: too large to keep a row,
-		// or so slow to write that every capture would be a visible stop. Saving
-		// itself still works, so this is not a core without a state.
-		r.note = "这个核心一份存档太慢太大，时间轴没有开；存档面板照旧可用"
+	max := checkpointMax(len(data))
+	if max == 0 {
+		r.note = "这个核心一份存档太大，检查点没有开；存档面板照旧可用"
 		return
 	}
+	r.planned, r.step, r.fps, r.max = true, 0, s.FPS(), max
 	r.cost = cost
-	r.add(n, data)
+	r.last = frame
+	r.note = ""
+	if max == 1 {
+		r.note = "只保留 1 个检查点：一份存档接近上限"
+	}
+	r.add(frame, data)
 }
 
 // rewindTo puts the game at the entry i of the row: the state goes back in, and

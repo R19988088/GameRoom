@@ -553,10 +553,8 @@ func (a *App) mergeFiles(targetID int, paths []string) {
 		merged++
 	}
 	a.buildVersions()
-	at := a.scroll.Y
 	a.recount()
-	a.refilter()
-	a.scroll.Y = at
+	a.keepAt(base.ID)
 	switch {
 	case merged > 0 && unknown > 0:
 		a.status = fmt.Sprintf("已并入 %d 个改版到《%s》，%d 个文件不在库里",
@@ -605,10 +603,8 @@ func (a *App) mergeInto(from, onto int) {
 	}
 	src.Family, src.Solo = base.ID, false
 	a.buildVersions()
-	at := a.scroll.Y
 	a.recount()
-	a.refilter()
-	a.scroll.Y = at
+	a.keepAt(base.ID)
 	a.status = fmt.Sprintf("已把《%s》并到《%s》", src.Title, base.Title)
 }
 
@@ -662,10 +658,8 @@ func (a *App) setSolo(id int) {
 		}
 	}
 	a.buildVersions()
-	at := a.scroll.Y
 	a.recount()
-	a.refilter()
-	a.scroll.Y = at
+	a.keepAt(id)
 	a.status = g.Title + " 已取消合并"
 }
 

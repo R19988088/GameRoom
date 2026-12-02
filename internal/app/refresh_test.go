@@ -28,6 +28,10 @@ func TestRefreshSitsLeftOfTheSearch(t *testing.T) {
 		t.Errorf("the refresh button sits at %v, the search at %v: it is not left of it",
 			refresh.X, search.X)
 	}
+	if refresh.X+refresh.W > 1400 || search.X+search.W > 1400 {
+		t.Errorf("the bar's right pair runs past the window: refresh ends at %v, search at %v",
+			refresh.X+refresh.W, search.X+search.W)
+	}
 
 	tt.ClickAtWith(0, refresh.X+refresh.W/2, refresh.Y+refresh.H/2)
 	tt.Frame()

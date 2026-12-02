@@ -140,6 +140,7 @@ var knobs = []knob{
 	{"SOFTEN", "柔化", 0, 1, 0, 1, 0.1},
 	{"SHARPEN", "S-Video 锐化", 0, 2, 0, 1, 0.1},
 	{"NTSCintensity", "NTSC 色彩强度", 0, 2, 0, 1, 0.1},
+	{"FRAME_INTERP", "补帧到60", 0, 1, 1, 1, 0.1},
 	{"SAT", "饱和度", 0, 1.5, 0, 1, 0.1},
 	{"BLK", "黑电平 (%)", -17.5, 7.5, 0, 1, 0.1},
 	{"EXPOSURE", "曝光", 0.1, 2, 0, 1, 0.1},
@@ -230,6 +231,10 @@ func (a *App) crtEffect(w, h float32) (shader.Effect, bool) {
 		}
 		u := map[string]any{}
 		for _, k := range knobs {
+			if k.key == interpKey {
+				// 补帧到60 drives the app, not a pass: it is not a uniform.
+				continue
+			}
 			u[uniformName(k.key)] = float64(a.value(k.key))
 		}
 		u["B_CORNER"] = float64(a.value("B_CORNER"))
@@ -330,6 +335,10 @@ func (a *App) crtEffect(w, h float32) (shader.Effect, bool) {
 	}
 	u := map[string]any{}
 	for _, k := range knobs {
+		if k.key == interpKey {
+			// 补帧到60 drives the app, not a pass: it is not a uniform.
+			continue
+		}
 		u[uniformName(k.key)] = float64(a.value(k.key))
 	}
 	// PP-reflex v2: the same pass, with its own corner block instead of the port's
@@ -1155,6 +1164,7 @@ func (a *App) filterButton(c *ui.Context, t *ui.Theme) {
 func (a *App) toggleFilters() {
 	a.filtersOpen = !a.filtersOpen
 	a.padsOpen = false
+	a.toolsOpen = false
 	a.cap = ""
 	a.dragKey = ""
 	if a.filtersOpen {
@@ -1599,4 +1609,3 @@ func round1(v float64) float32 {
 func (a *App) saveTune() { a.saveConfig() }
 
 func fmt1(v float32) string { return strconv.FormatFloat(float64(v), 'f', 1, 32) }
-

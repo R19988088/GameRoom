@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image"
 	"image/draw"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/R19988088/GameRoom/internal/core"
 	"github.com/R19988088/GameRoom/internal/library"
 )
 
@@ -22,6 +24,11 @@ import (
 // the floating bar, the platform's menus float below it, and the bar itself
 // is a plate of glass the covers show through.
 func (a *App) view(c *ui.Context) {
+	// The core thread needs the window handle to map the pointer; the window
+	// itself answers that question only on this thread.
+	if a.win != nil {
+		a.hwnd.Store(a.win.NativeHandle())
+	}
 	// What the last frame's menu clicks queued runs first, so this frame's
 	// lines are cut from the games as they are now.
 	a.runQueue()
@@ -48,6 +55,9 @@ func (a *App) view(c *ui.Context) {
 		// see them behind.
 		a.toolbar(c, t)
 	})
+	// After the frame is built the list is where the player left it; a place
+	// that has stopped moving is written to config.json for the next start.
+	a.noteScroll()
 }
 
 // playerView draws the window over a running game: the game's picture fills it,
@@ -56,11 +66,13 @@ func (a *App) view(c *ui.Context) {
 // is the game's window and the title bar already carries its name.
 func (a *App) playerView(c *ui.Context, t *ui.Theme) {
 	a.pumpCore()
-	a.pumpMouse()
 	a.pushPad()
 	a.padTick()
 	if a.savesOpen {
 		a.saveTick()
+	}
+	if a.toolsOpen {
+		a.toolTick()
 	}
 	w, h := c.Size()
 	ui.Box(c).Fill().Background(ui.Hex("#000000")).Children(func() {
@@ -74,6 +86,9 @@ func (a *App) playerView(c *ui.Context, t *ui.Theme) {
 		}
 		if a.savesOpen {
 			a.savePanel(c, t)
+		}
+		if a.toolsOpen {
+			a.toolsPanel(c, t)
 		}
 	})
 }
@@ -90,21 +105,33 @@ func (a *App) pumpCore() {
 		return
 	}
 	n := a.core.Frames()
-	if n == a.gameFrames && a.gameBmp != nil {
+	now := time.Now()
+	b := f.Bounds()
+	if n != a.gameFrames || a.gameBmp == nil {
+		a.interpTick(now, true)
+		a.interpKeep(true)
+		if a.gameImg == nil || a.gameImg.Bounds().Size() != b.Size() {
+			a.gameImg = image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+		}
+		draw.Draw(a.gameImg, a.gameImg.Bounds(), f, b.Min, draw.Src)
+		if a.gameBmp == nil {
+			a.gameBmp = ui.NewBitmap(a.gameImg).Pixelated()
+		} else {
+			a.gameBmp.Update(a.gameImg)
+		}
+		a.gameFrames = n
+		a.frameW, a.frameH = b.Dx(), b.Dy()
+		a.interpKeep(false)
 		return
 	}
-	b := f.Bounds()
-	if a.gameImg == nil || a.gameImg.Bounds().Size() != b.Size() {
-		a.gameImg = image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	// This page has no new picture: the core is slower than the window. With
+	// 补帧到60 on it is filled with the frame between the last two, so a 30 fps
+	// game steps twice as often instead of holding the same picture for two
+	// pages.
+	a.interpTick(now, false)
+	if a.interpWeight() {
+		a.interpBlend()
 	}
-	draw.Draw(a.gameImg, a.gameImg.Bounds(), f, b.Min, draw.Src)
-	if a.gameBmp == nil {
-		a.gameBmp = ui.NewBitmap(a.gameImg).Pixelated()
-	} else {
-		a.gameBmp.Update(a.gameImg)
-	}
-	a.gameFrames = n
-	a.frameW, a.frameH = b.Dx(), b.Dy()
 }
 
 // gamePicture draws the game at the shape its platform's glass was: the picture
@@ -117,6 +144,9 @@ func (a *App) gamePicture(c *ui.Context, w, h float32) {
 	if a.gameBmp == nil {
 		return
 	}
+	// The pointer is mapped onto the picture's own shape, so the mouse pump on
+	// the core thread reads the same ratio this frame draws with.
+	a.mouseRatio.Store(math.Float32bits(a.pictureRatio()))
 	// The glass owns the whole window: the picture sits inside it at PIC_SIZE and
 	// the bezel reflects the picture out to the window's own edges, in the same
 	// page as the game. The chain runs as pass 30/32 → 33 → 34 → 35 → 36 → 37
@@ -168,6 +198,7 @@ func (a *App) floatControls(c *ui.Context, t *ui.Theme) {
 	ui.Row(c).Absolute().Left(edgeInset).Right(edgeInset).Top(edgeInset).Height(backButtonSize).Gap(8).Children(func() {
 		a.backButton(c, t)
 		ui.Box(c).Grow(1)
+		a.toolsButton(c, t)
 		a.saveButton(c, t)
 		a.controllerButton(c, t)
 		a.filterButton(c, t)
@@ -211,7 +242,10 @@ func (a *App) backButton(c *ui.Context, t *ui.Theme) {
 	}
 	// Escape leaves the game from the keyboard — but while a panel is open it
 	// belongs to the panel, which closes on it, so the button stays quiet.
-	if !a.filtersOpen && !a.padsOpen && !a.savesOpen {
+	// A keyboard machine (DOS / PC-98) is the exception: Escape is an ordinary
+	// key there, the one every game's own menu hangs on, so it must reach the
+	// guest instead of closing the player. Leave with the arrow in that case.
+	if a.padLive != "" && !a.filtersOpen && !a.padsOpen && !a.savesOpen && !a.toolsOpen {
 		b.Shortcut(0, ui.KeyEscape)
 	}
 }
@@ -231,18 +265,45 @@ func (a *App) toolbar(c *ui.Context, t *ui.Theme) {
 				a.contentRow(c, t)
 			})
 		})
-		// The refresh pill and the search belong together: they are what asks
-		// the shelf what it holds, so they sit as one pair at the bar's right
-		// end instead of among the chips.
-		ui.Row(c).Height(46).Gap(6).AlignItems(ui.Center).Children(func() {
-			a.refreshPill(c, t)
-			a.searchField(c, t)
-		})
+	})
+	// The refresh pill and the search belong together: they are what asks the
+	// shelf what it holds, so they sit as one pair at the bar's right end
+	// instead of among the chips. They are their own layer so a long strip of
+	// chips cannot push them past the window edge.
+	ui.Row(c).Absolute().Right(20).Top(14).Height(46).Gap(6).
+		AlignItems(ui.Center).Children(func() {
+		a.modePill(c, t)
+		a.refreshPill(c, t)
+		a.searchField(c, t)
 	})
 }
 
-// refreshPill rereads the library from the database: a rom copied in, a cover
-// fetched or an edit made outside the shelf shows up without restarting it.
+// modePill switches which picture a DOS&PC98 card shows: the game's box cover,
+// or its 640×400 title screen. It is one more short pill at the right end of
+// the bar, and its own label says which picture the shelf is showing now. Only
+// the SimUI shelf has two pictures; on every other shelf the pill is not drawn.
+func (a *App) modePill(c *ui.Context, t *ui.Theme) {
+	if a.lib == nil || !a.simuiShelf() {
+		return
+	}
+	label, glyph := "封面", "▥"
+	if a.shelfMode() == viewShot {
+		label, glyph = "标题", "▤"
+	}
+	p := a.chipBase(c, 32, false).PaddingX(11)
+	if p.Hovered() {
+		p.Border(1, ui.Hex("#ffffff4d"))
+	}
+	p.Children(func() {
+		ui.Text(c, glyph).FontSize(11).TextColor(t.TextMuted.Alpha(0.8))
+		ui.Text(c, label).FontSize(12).FontWeight(500).TextColor(t.TextMuted).SingleLine()
+	})
+	p.Label("切换封面 / 标题画面")
+	if p.Clicked() {
+		a.toggleMode()
+	}
+}
+
 func (a *App) refreshPill(c *ui.Context, t *ui.Theme) {
 	p := a.chipBase(c, 32, false).PaddingX(11)
 	if p.Hovered() {
@@ -252,23 +313,46 @@ func (a *App) refreshPill(c *ui.Context, t *ui.Theme) {
 		ui.Text(c, "刷新").FontSize(12).FontWeight(500).TextColor(t.TextMuted).SingleLine()
 	})
 	p.Label("刷新列表")
-	if p.Clicked() {
-		// The rom folder is read again first, so a dump copied in beside the
-		// others arrives as a card of its own, then the library is reread at the
-		// top of the next frame, before the lines are cut from its games.
-		a.later(func() {
+	if p.Clicked() && !a.rescanning {
+		// The folder walk can take seconds on a big tree; keep it off the
+		// frame thread so the shelf still scrolls while it runs. The list is
+		// reread on the UI thread when the walk is done.
+		a.rescanning = true
+		a.status = "正在刷新…"
+		// Where the shelf stands when the button is pressed is where it must
+		// come back to, even if the walk takes seconds and the player scrolls
+		// while it runs.
+		a.rememberPlace()
+		work := func() {
 			n, err := 0, error(nil)
+			t0 := time.Now()
 			if a.db != nil {
 				n, err = library.Rescan(a.db, a.root)
 			}
-			a.reload()
-			switch {
-			case err != nil:
-				a.status = "扫描 rom 失败：" + err.Error()
-			case n > 0:
-				a.status = fmt.Sprintf("刷新完成：新增 %d 个", n)
-			}
-		})
+			rescan := time.Since(t0)
+			a.postUI(func() {
+				a.reload()
+				a.rescanning = false
+				core.Log("刷新列表：扫描 %dms，重读 %dms，新增 %d", rescan.Milliseconds(), time.Since(t0).Milliseconds()-rescan.Milliseconds(), n)
+				switch {
+				case err != nil:
+					a.status = "扫描 rom 失败：" + err.Error()
+				case n > 0:
+					a.status = fmt.Sprintf("刷新完成：新增 %d 个", n)
+				default:
+					// reload leaves a read error in the status; only a clean reread
+					// says there was nothing new.
+					if !strings.HasPrefix(a.status, "读库失败") {
+						a.status = "刷新完成：没有新文件"
+					}
+				}
+			})
+		}
+		if a.win == nil {
+			work()
+		} else {
+			go work()
+		}
 	}
 }
 
@@ -500,7 +584,7 @@ func (a *App) searchField(c *ui.Context, t *ui.Theme) {
 	plate.Width(248).PaddingX(11)
 	plate.Children(func() {
 		in := ui.TextInputBase(c.Key("search"), &a.query).Fill().FontSize(12).
-			TextColor(t.Text).Placeholder("搜索游戏名 / rom 名").Label("搜索游戏名").
+			TextColor(t.Text).Placeholder("搜索中/日/英文名或 rom 名").Label("搜索游戏名").
 			PlaceholderColor(t.TextMuted.Alpha(0.65))
 		if in.Changed() {
 			a.refilter()
@@ -553,13 +637,107 @@ func (a *App) chipBase(c *ui.Context, height float32, chosen bool) ui.Element {
 // line: it scrolls away with them, so a shelf at rest starts under the bar
 // and a scrolled one runs up behind it.
 const (
-	cardH   = 192
-	cardMin = 200
-	cardGap = 8
-	headH   = 30
-	secGap  = 18
-	topGap  = 74
+	cardH      = 192
+	cardCoverH = 128
+	cardStripH = 26
+	cardMin    = 200
+	cardGap    = 8
+	// DOS&PC98 draw at two sizes, one per picture: SimUI's box cover is
+	// portrait (0.72, the shape every box in that set has), its title screen
+	// 640×400 and landscape. Whichever mode is on decides the card's shape, and
+	// a shelf of eighty games still reads at a glance.
+	// This is the DOS shelf's own sizing; every other shelf keeps the fixed
+	// five-day measurements above.
+	simuiMin          = 120
+	simuiCoverMin     = 120
+	simuiMaxCols      = 12
+	simuiCoverMaxCols = 8
+	simuiGap          = 6
+	simuiStripH       = 18
+	headH             = 30
+	secGap            = 18
+	topGap            = 74
 )
+
+// The two pictures a DOS&PC98 card can show, kept per shelf in config.json: 封面
+// is the box the game shipped in, 标题 is its 640×400 title screen. A shelf with
+// no entry — every shelf the first time — opens on the box covers, the way SimUI
+// drew that shelf. Every other shelf has one picture only and no switch.
+const (
+	viewCover = "cover"
+	viewShot  = "shot"
+)
+
+// shelfMode is the picture the shelf on screen is showing now.
+func (a *App) shelfMode() string {
+	if a.simuiShelf() && a.cfg.View != nil && a.cfg.View.Modes != nil {
+		// "title" was the first name of this mode; a config written then still
+		// means the title screen.
+		if m := a.cfg.View.Modes[a.group]; m == viewShot || m == "title" {
+			return viewShot
+		}
+	}
+	return viewCover
+}
+
+// simuiShelf reports whether this shelf is the one SimUI kept two pictures for:
+// DOS and PC98, whose cards can show either the game's box or its title screen.
+func (a *App) simuiShelf() bool {
+	if a.lib == nil {
+		return a.group == library.DOSGroup
+	}
+	for _, p := range a.lib.PlatformsOf(a.group) {
+		if p.Group == library.DOSGroup {
+			return true
+		}
+	}
+	return false
+}
+
+// setMode writes one shelf's display into config.json's view block, making the
+// block the first time anything is kept.
+func (a *App) setMode(mode string) {
+	if a.cfg.View == nil {
+		a.cfg.View = &viewState{}
+	}
+	if a.cfg.View.Modes == nil {
+		a.cfg.View.Modes = map[string]string{}
+	}
+	a.cfg.View.Modes[a.group] = mode
+}
+
+// toggleMode is the pill's click: the shelf flips between the game's box
+// covers and its title screens, keeping the card that was chosen and the place
+// it was read at.
+func (a *App) toggleMode() {
+	a.rememberPlace()
+	if a.shelfMode() == viewShot {
+		a.setMode(viewCover)
+		a.status = "显示：封面"
+	} else {
+		a.setMode(viewShot)
+		a.status = "显示：标题画面"
+	}
+	a.stale = true
+	a.refilter()
+	a.restorePlace()
+	a.saveView()
+}
+
+// dipSize is the window's content size in DIPs, which is the unit every
+// measurement in this file is written in. MyGo hands the frame's pixel size to
+// the view; on a 175% screen that is 1.75 times the DIP width, and cutting the
+// grid from it would put twice the cards in a row that fits.
+func (a *App) dipSize(c *ui.Context) (float32, float32) {
+	w, h := c.Size()
+	if a.win == nil {
+		return w, h
+	}
+	if s := uiScale(a.win.NativeHandle()); s > 1 {
+		return w / s, h / s
+	}
+	return w, h
+}
 
 // body is the games that pass the platform, menu and search, filed in the
 // sections the bar's standard makes them. It owns the window: the covers
@@ -570,9 +748,24 @@ func (a *App) body(c *ui.Context, t *ui.Theme) {
 		a.message(c, t, "这里还没有游戏", "换个平台或分类，或检查 rom 目录")
 		return
 	}
-	w, h := c.Size()
+	w, h := a.dipSize(c)
+	if !a.simuiShelf() {
+		// Every shelf but the DOS&PC98 one keeps the five-day layout: it cuts
+		// the wall in the window's own pixels, so a 1696px window gets the
+		// seven 200-DIP cards it always had, not three double-size ones. The
+		// DOS shelf keeps DIPs because its box/title wall was sized in them.
+		w, h = c.Size()
+	}
 	if a.layout(w) {
 		a.stale = false
+	}
+	// A cover/title switch, a window resize or a narrower search can cut the
+	// wall shorter than the place that was remembered for the old one. The
+	// container clamps its own offset, but the body cuts the visible lines
+	// from this field, so an offset past the new end would skip the last rows
+	// and leave the bottom blank. Keep it in range here, before the cut.
+	if maxY := max(0, a.contentH-(h-34)); a.scroll.Y > maxY {
+		a.scroll.Y = maxY
 	}
 
 	// Only the lines the window can show (and a little beyond) are built: a
@@ -584,7 +777,7 @@ func (a *App) body(c *ui.Context, t *ui.Theme) {
 		ui.Box(c).Height(a.contentH).Children(func() {
 			for i := range a.lines {
 				ln := &a.lines[i]
-				if ln.top+cardH < from || ln.top > to {
+				if ln.top+a.tileH < from || ln.top > to {
 					continue
 				}
 				if ln.head >= 0 {
@@ -592,7 +785,7 @@ func (a *App) body(c *ui.Context, t *ui.Theme) {
 					continue
 				}
 				row := ui.Row(c).Absolute().Left(0).Right(0).Top(ln.top).
-					Height(cardH).Gap(cardGap).AlignItems(ui.Stretch)
+					Height(a.tileH).Gap(a.tileGap).AlignItems(ui.Stretch)
 				row.Children(func() {
 					for _, idx := range ln.games {
 						a.card(c, t, idx)
@@ -612,14 +805,47 @@ func (a *App) body(c *ui.Context, t *ui.Theme) {
 }
 
 // layout lays the body out for a window w DIPs wide, and reports whether it
-// had to: a new width, or a new shelf, standard or search, rebuilds the lines.
+// had to: a new width, or a new shelf, standard, search or display mode, cuts
+// the lines again. The card measurements are part of the cut: a SimUI shelf's
+// picture is as tall as its card is wide, so a window that stays at the same
+// column count still gives its cards a new height.
 func (a *App) layout(w float32) bool {
-	cols := int((w - 52 + cardGap) / (cardMin + cardGap))
-	cols = max(3, min(cols, 8))
-	if !a.stale && cols == a.cols && len(a.lines) > 0 {
+	mode := a.shelfMode()
+	sim := a.simuiShelf()
+	gap, minW, maxCols := float32(cardGap), float32(cardMin), 8
+	if sim {
+		gap, maxCols = simuiGap, simuiMaxCols
+		// A box cover is portrait, so it gets its own column cap: the same
+		// width as a title screen would make the wall too tall, and a cap of
+		// twelve would shrink every box to a stamp.
+		minW = simuiCoverMin
+		if mode == viewShot {
+			minW = simuiMin
+		} else {
+			maxCols = simuiCoverMaxCols
+		}
+	}
+	cols := int((w - 52 + gap) / (minW + gap))
+	cols = max(3, min(cols, maxCols))
+	tileW := (w - 52 - gap*float32(cols-1)) / float32(cols)
+	tileH, coverH := float32(cardH), float32(cardCoverH)
+	if sim {
+		if mode == viewShot {
+			// A 640×400 title screen is 1.6 wide for its height.
+			coverH = min(max(tileW*0.625, 64), 176)
+		} else {
+			// A box is 0.72, the shape every cover in SimUI's DOS&PC98 set has.
+			coverH = min(max(tileW/0.72, 110), 300)
+		}
+		// The picture, its strip and the two little margins around them.
+		tileH = 4 + coverH + 2 + simuiStripH + 4
+	}
+	if !a.stale && cols == a.cols && mode == a.layoutMode && w == a.layoutW && len(a.lines) > 0 {
 		return false
 	}
 	a.cols = cols
+	a.tileW, a.tileH, a.tileCoverH, a.tileGap = tileW, tileH, coverH, gap
+	a.layoutW, a.layoutMode = w, mode
 	a.lines = a.lines[:0]
 	y := float32(topGap)
 	for i := range a.sections {
@@ -635,13 +861,16 @@ func (a *App) layout(w float32) bool {
 				games = append(games, g)
 			}
 			a.lines = append(a.lines, line{top: y, head: -1, games: games})
-			y += cardH + cardGap
+			y += tileH + gap
 		}
 		if s.name != "" {
 			y += secGap
 		}
 	}
 	a.contentH = y + 24
+	// A remembered chip's scroll can only be turned into pixels now that the
+	// lines exist for this width.
+	a.applyPendingPlace()
 	return true
 }
 
@@ -664,67 +893,187 @@ func (a *App) header(c *ui.Context, t *ui.Theme, ln *line) {
 	})
 }
 
-// card is one game: its cover at its own aspect ratio, and its title. A click
-// takes it, a double click plays it.
+// rowHeight is the height of one row of the body: a card, whose height depends
+// on which picture it shows. Before the first layout it is the cover card's own
+// height.
+func (a *App) rowHeight() float32 {
+	if a.tileH > 0 {
+		return a.tileH
+	}
+	return cardH
+}
+
+// of the cover's own colour. A click takes it, a double click plays it. When it
+// is the chosen card, its two colours swap, the strip grows past the picture's
+// edges and the picture lifts off the wall on a shadow: the one card being read
+// is the one card that is not flat.
 func (a *App) card(c *ui.Context, t *ui.Theme, idx int) {
 	g := a.shown[idx]
 	chosen := idx == a.chosen
+	path := a.coverAbs(a.cardPicture(g))
+	bmp := a.cover(path)
+	bg, fg := a.stripInk(path, bmp != nil)
+	if chosen {
+		bg, fg = inverseInk(bg, fg)
+	}
 
-	b := ui.ButtonBase(c).Grow(1).Basis(0).Height(cardH).Padding(4).Radius(12)
+	b := ui.ButtonBase(c).Grow(1).Basis(0).Height(a.rowHeight()).Padding(4).Radius(12)
 	if b.Hovered() {
 		b.Background(ui.Hex("#ffffff0a"))
 	}
 	b.Children(func() {
-		ui.Column(c).Fill().Gap(5).Children(func() {
-			cover := ui.Box(c).Height(128).Radius(10).
-				Background(ui.Hex("#0b0b10")).Center().Clip()
-			if chosen {
-				cover.Border(2, t.Accent)
+		gap := float32(5)
+		if a.simuiShelf() {
+			gap = 2
+		}
+		ui.Column(c).Fill().Gap(gap).Children(func() {
+			coverH := a.tileCoverH
+			if coverH <= 0 {
+				coverH = cardCoverH
 			}
-			cover.Children(func() {
-				if bmp := a.cover(a.coverAbs(a.cardCover(g))); bmp != nil {
-					// Contain, not Cover: a flyer keeps its own shape
-					// instead of being cropped to the card.
-					ui.Image(c, bmp).Fill().Fit(ui.Contain).Radius(10)
-				} else {
-					ui.Text(c, initial(g.Title)).FontSize(30).FontWeight(700).
-						TextColor(t.TextMuted.Alpha(0.35))
+			// The bar is the picture's width, not the card's: a 4:3 cover in a
+			// wide card is letterboxed, and a full-width bar under it reads as
+			// text floating far from the picture. This is the title-width
+			// correction, not a cover resize; the cover keeps the old 128 height.
+			coverW := float32(0)
+			if bmp != nil {
+				if bw, bh := bmp.Size(); bh > 0 {
+					coverW = coverH * float32(bw) / float32(bh)
 				}
-			})
-
-			ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
-				// 星在标题左边：没收藏也占同样宽的一个位子，收藏与否标题都对齐。
-				star := ui.Box(c).Width(10).Height(14).AlignItems(ui.Center)
-				star.Children(func() {
-					if g.Favorite {
-						ui.Text(c, "★").FontSize(9).TextColor(t.Accent)
+				if maxW := a.tileW - 8; maxW > 0 && coverW > maxW {
+					coverW = maxW
+				}
+			}
+			wrap := ui.Box(c).Height(coverH).Radius(10).
+				Background(ui.Hex("#0b0b10"))
+			if chosen {
+				// The picture grows under the title instead of pushing the grid
+				// around: a transform leaves the line's geometry alone.
+				wrap.Scale(1.06, 1.06).TransformOrigin(0.5, 0.5).
+					Shadow(0, 12, 30, 0, ui.Hex("#000000e6"))
+			}
+			wrap.Children(func() {
+				cover := ui.Box(c).Fill().Radius(10).
+					Background(ui.Hex("#0b0b10")).Center().Clip()
+				cover.Children(func() {
+					if bmp != nil {
+						// Contain, not Cover: a flyer keeps its own shape
+						// instead of being cropped to the card.
+						ui.Image(c, bmp).Fill().Fit(ui.Contain).Radius(10)
+					} else {
+						ui.Text(c, initial(g.Title)).FontSize(30).FontWeight(700).
+							TextColor(t.TextMuted.Alpha(0.35))
 					}
 				})
-				ui.Text(c, g.Title).FontSize(12).FontWeight(500).TextColor(t.Text).
-					SingleLine().Grow(1)
 			})
 
+			a.titleStrip(c, t, g, chosen, bg, fg, coverW)
 			// The versions of this game hang under it: which dump plays, and
-			// the button that opens the list.
-			a.versionBar(c, t, g)
+			// the button that opens the list. A SimUI card is too short for a
+			// second row, so it carries the count on its strip instead.
+			if !a.simuiShelf() {
+				a.versionBar(c, t, g)
+			}
 		})
 	})
 
+	a.cardActions(c, t, b, g, idx)
+}
+
+// stripInk is the pair of colours a card's title strip wears: the cover's own
+// dominant tone, and letters picked to read on it. Until the picture has been
+// decoded the strip keeps a neutral dark; a game with no cover at all keeps a
+// slightly lighter one, so the missing picture still has a title plate.
+func (a *App) stripInk(path string, hasCover bool) (string, string) {
+	if tone := a.tone(path); tone != "" {
+		return inkOn(tone)
+	}
+	if hasCover {
+		return "#15161d", "#ececf1"
+	}
+	return "#23242c", "#e7e7ec"
+}
+
+// titleStrip is the bar under a card's picture. It is the full width of the
+// picture at rest, with its colour drawn a couple of DIPs in; chosen, the bar
+// grows onto the picture's edges, taller, and takes the letters' colour while
+// the letters take the bar's. Its own shadow lifts it off the page with the
+// picture above.
+func (a *App) titleStrip(c *ui.Context, t *ui.Theme, g library.Game, chosen bool, bg, fg string, width float32) {
+	h := float32(cardStripH)
+	if a.simuiShelf() {
+		h = simuiStripH
+	}
+	left, right, top, bh := float32(2), float32(2), float32(2), h-4
+	pad, starW := float32(7), float32(10)
+	if a.simuiShelf() {
+		// A SimUI card is short and its picture narrow: the strip gives the
+		// name the space the star would otherwise take twice.
+		pad, starW = 5, 8
+	}
+	if chosen {
+		left, right, top, bh = -3, -3, -2, h+5
+	}
+	strip := ui.Box(c).Height(h)
+	if width > 0 {
+		// The bar hugs the picture; centered under a letterboxed cover so the
+		// title starts where the picture starts, not at the card's edge.
+		strip.Width(width).AlignSelf(ui.Center)
+	}
+	strip.Children(func() {
+		bar := ui.Box(c).Absolute().Left(left).Right(right).Top(top).Height(bh).
+			Radius(0, 0, 9, 9).Background(ui.Hex(bg)).
+			Border(1, ui.Hex(fg).Alpha(0.16))
+		if chosen {
+			bar.Shadow(0, 8, 20, 0, ui.Hex("#000000cc"))
+		}
+		ui.Row(c).Absolute().Left(0).Right(0).Top(0).Height(h).
+			PaddingX(pad).Gap(4).AlignItems(ui.Center).Children(func() {
+			// 星在标题左边：没收藏也占同样宽的一个位子，收藏与否标题都对齐。
+			star := ui.Box(c).Width(starW).Height(14).AlignItems(ui.Center)
+			star.Children(func() {
+				if g.Favorite {
+					ui.Text(c, "★").FontSize(9).TextColor(ui.Hex(fg))
+				}
+			})
+			title := ui.Text(c, g.Title).FontSize(12).FontWeight(500).
+				TextColor(ui.Hex(fg)).SingleLine().Grow(1)
+			if a.simuiShelf() {
+				title.FontSize(10)
+			}
+			if chosen {
+				title.FontWeight(600)
+			}
+			// At nine cards across the strip is too narrow for a count; the
+			// version list is still one click away in the card's menu.
+			if n := len(a.versionsOf(g)); n > 1 && a.simuiShelf() && a.tileW >= 108 {
+				ui.Text(c, fmt.Sprintf("版%d", n)).FontSize(9).
+					TextColor(ui.Hex(fg).Alpha(0.75))
+			}
+		})
+	})
+}
+
+// cardActions is what a card does when it is pointed at: take the
+// click, play on a double click or Enter, take dropped dumps, merge when one is
+// dragged onto another with Ctrl held, and open their own menu on the right
+// button.
+func (a *App) cardActions(c *ui.Context, t *ui.Theme, b ui.Element, g library.Game, idx int) {
 	// A click chooses the card; a second one on the same card, soon enough,
 	// starts it. Enter on the chosen card does the same — the key reaches the
 	// element that has the focus, and the card takes it when it is pressed.
 	if b.DoubleClicked() || b.Shortcut(0, ui.KeyEnter) {
-		a.chosen = idx
+		a.chosen, a.lastGame = idx, g.ID
 		a.launchChosen()
 	} else if b.Clicked() {
 		now := time.Now()
 		if a.lastClick == g.ID && now.Sub(a.lastClickAt) < 650*time.Millisecond {
 			a.lastClick, a.lastClickAt = 0, now
-			a.chosen = idx
+			a.chosen, a.lastGame = idx, g.ID
 			a.launchChosen()
 		} else {
 			a.lastClick, a.lastClickAt = g.ID, now
-			a.chosen = idx
+			a.chosen, a.lastGame = idx, g.ID
 		}
 	}
 
@@ -881,9 +1230,26 @@ func (a *App) fieldList(c *ui.Context, t *ui.Theme, g library.Game) {
 // name tells which one this is.
 func romNameOf(g library.Game) string { return romStem(g.RomPath) }
 
-// cardCover is the picture a card shows: the cover of the dump that plays for
-// it, and the card's own when that dump has none — so switching the default
-// version switches the cover too.
+// cardPicture is the picture a card shows now: 封面 is the box cover of the
+// dump that plays for it — the card's own when that dump has none — and 标题 is
+// the title screen. A shelf without box art falls through to the one picture it
+// has, so every other shelf is untouched.
+func (a *App) cardPicture(g library.Game) string {
+	if a.shelfMode() == viewShot {
+		return a.cardCover(g)
+	}
+	if b := a.versionTarget(g).BoxArt; b != "" {
+		return b
+	}
+	if g.BoxArt != "" {
+		return g.BoxArt
+	}
+	return a.cardCover(g)
+}
+
+// cardCover is the title screen a card shows for its dump: the cover of the
+// dump that plays for it, and the card's own when that dump has none — so
+// switching the default version switches the picture too.
 func (a *App) cardCover(g library.Game) string {
 	if c := a.versionTarget(g).Cover; c != "" {
 		return c

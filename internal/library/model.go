@@ -66,10 +66,19 @@ type Game struct {
 	Title string
 	// Name is the title the catalogue gives the game ("Alien vs. Predator"),
 	// "" until it is known. The card shows Title, which Load fills from here.
-	Name      string
-	RomPath   string // relative to rom/, as "arc/SNK/dino.zip"
-	Size      int64  // bytes, 0 when unknown
-	Cover     string // relative to 数据/, as "covers/arc/dino.png", "" when none
+	Name string
+	// Alt holds the other names a game is known by — the English or Japanese
+	// title beside the Chinese one, "|"-separated. It is search-only: what the
+	// card shows stays Title.
+	Alt     string
+	RomPath string // relative to rom/, as "arc/SNK/dino.zip"
+	Size    int64  // bytes, 0 when unknown
+	Cover   string // relative to 数据/, as "covers/arc/dino.png", "" when none
+	// BoxArt is the game's box cover, beside the picture Cover holds: a DOS or
+	// PC-98 card can show either the box the game shipped in or the 640×400
+	// title screen, and 封面 is the box. Empty for every other shelf, whose
+	// Cover already is the box.
+	BoxArt    string
 	Year      int
 	Publisher string
 	Genre     string

@@ -901,6 +901,13 @@ func (a *App) controlsPath() string { return filepath.Join(a.root, "数据", "co
 // keyBinds turns the first player's keyboard bindings for a layout into the
 // table a running core reads: virtual-key code to RETROK code.
 func (a *App) keyBinds(layout string) map[int]int {
+	// A DOS or PC-98 game has no pad: the keyboard is the machine, so every key
+	// the desktop has reaches it — letters for commands, Esc/Enter for menus,
+	// Ctrl+key shortcuts. Handing it the twelve pad keys instead leaves a game
+	// that waits for a name or a menu choice with nothing to press.
+	if layout == "" {
+		return core.DesktopKeys()
+	}
 	return keyBindsOf(a.padProfile(layout))
 }
 
@@ -1321,6 +1328,7 @@ func (a *App) padMask(player int, keys map[int]bool, pads map[int]map[int]bool) 
 func (a *App) togglePads() {
 	a.padsOpen = !a.padsOpen
 	a.filtersOpen = false
+	a.toolsOpen = false
 	a.cap = ""
 	a.capP = 0
 	if a.padsOpen {

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/R19988088/GameRoom/internal/core"
@@ -40,11 +41,25 @@ func main() {
 	if s := os.Getenv("GAMEROOM_PROBE_SYS"); s != "" {
 		sysDir = s
 	}
-	s, err := core.Start(corePath, rom, sysDir)
+	var opts []string
+	if strings.HasPrefix(coreName, "fbneo") && os.Getenv("PROBE_STRICT") == "" {
+		opts = append(opts, "fbneo-allow-patched-romsets=enabled")
+	}
+	s, err := core.Start(corePath, rom, sysDir, opts...)
 	if err != nil {
 		fmt.Println("RESULT START_FAIL", err)
 		return
 	}
+	// The app plays the core's sound, which drains the pipe; without a reader
+	// FBNeo's audio callback fills it and the core stops stepping.
+	go func(p *core.AudioPipe) {
+		buf := make([]float32, 2048)
+		for {
+			if _, err := p.Read(buf); err != nil {
+				return
+			}
+		}
+	}(s.Audio())
 	go s.Run()
 	time.Sleep(time.Duration(secs * float64(time.Second)))
 

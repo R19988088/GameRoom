@@ -44,10 +44,21 @@ func installExceptionFilter() {
 				}
 				return exceptionContinueExecution
 			}
+			// EXCEPTION_RECORD: code, flags, inner pointer, address.
+			code := *(*uint32)(unsafe.Pointer(rec))
+			// 0xe06d7363 is the C++ "throw" code. FBNeo raises it by the
+			// thousand while it loads a set (its own catch handlers expect
+			// it), so writing a log line for each one both floods the log and
+			// stalls the core for a moment. Let it pass unlogged; a genuine
+			// fault still lands below.
+			if code == 0xe06d7363 {
+				return 0
+			}
+			addr := *(*uintptr)(unsafe.Pointer(rec + 16))
+			// A fault is exactly what the log exists for: no console, so this line
+			// is the only record of where the process died.
+			Log("异常 %#x @ %#x%s", code, addr, moduleOf(addr))
 			if os.Getenv("GAMEROOM_DEBUG") != "" {
-				// EXCEPTION_RECORD: code, flags, inner pointer, address.
-				code := *(*uint32)(unsafe.Pointer(rec))
-				addr := *(*uintptr)(unsafe.Pointer(rec + 16))
 				fmt.Fprintf(os.Stderr, "veh: exception %#x at %#x%s\n", code, addr, moduleOf(addr))
 			}
 			return 0

@@ -116,9 +116,9 @@ func ImportDOS(db *sql.DB, src, root string) (int, error) {
 	for _, g := range games {
 		nextGame++
 		if _, err := tx.Exec(`INSERT INTO game (id, platform_key, menu, title, name, rom_path, size,
-			cover, year, publisher, genre, region, board, favorite, core, sim_id)
-			VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, '', 0)`,
-			nextGame, g.PlatformKey, g.Title, g.Name, g.RomPath, g.Size, g.Cover,
+			cover, boxart, year, publisher, genre, region, board, favorite, core, sim_id)
+			VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, '', 0)`,
+			nextGame, g.PlatformKey, g.Title, g.Name, g.RomPath, g.Size, g.Cover, g.BoxArt,
 			g.Year, g.Publisher, g.Genre, g.Region); err != nil {
 			return 0, fmt.Errorf("insert game %s: %w", g.Title, err)
 		}
@@ -152,7 +152,7 @@ func dosGames(src, root string, rows map[string]dosRow) ([]Game, error) {
 	sort.Strings(stems)
 	for _, stem := range stems {
 		rel := DOSKey + "/" + stem + ".zip"
-		out = append(out, dosGame(DOSKey, stem, rel, root, rows))
+		out = append(out, dosGame(DOSKey, stem, rel, src, root, rows))
 	}
 
 	// PC-98: the image lives in a folder named after the game, so two games
@@ -175,14 +175,14 @@ func dosGames(src, root string, rows map[string]dosRow) ([]Game, error) {
 			continue
 		}
 		rel := PC98Key + "/" + name + "/" + image
-		out = append(out, dosGame(PC98Key, name, rel, root, rows))
+		out = append(out, dosGame(PC98Key, name, rel, src, root, rows))
 	}
 	return out, nil
 }
 
 // dosGame is one row: its title from list.csv, the archive's own name kept
 // beside it so the rom can still be found by the name it shipped under.
-func dosGame(key, stem, rel, root string, rows map[string]dosRow) Game {
+func dosGame(key, stem, rel, src, root string, rows map[string]dosRow) Game {
 	g := Game{PlatformKey: key, Title: stem, Name: titleFromRomName(stem), RomPath: rel}
 	if st, err := os.Stat(filepath.Join(root, "rom", filepath.FromSlash(rel))); err == nil {
 		g.Size = st.Size()
@@ -214,7 +214,58 @@ func dosGame(key, stem, rel, root string, rows map[string]dosRow) Game {
 	if _, err := os.Stat(filepath.Join(root, "数据", "covers", key, stem+".png")); err == nil {
 		g.Cover = "covers/" + key + "/" + stem + ".png"
 	}
+	// SimUI kept a second picture of every DOS&PC98 game: the box it shipped
+	// in. It is copied in beside the title screen, under a name of its own, so
+	// a card can show the box by default and the title screen on request.
+	g.BoxArt = boxArtInto(src, root, key, stem)
 	return g
+}
+
+// boxArtInto copies a game's box cover out of SimUI's theme into
+// 数据/covers/<platform>/, and returns its path relative to 数据/. The file
+// keeps its own extension (the set is jpg and png mixed), and gets ".box"
+// before it so it never sits on the title screen's name. "" when SimUI has no
+// box for that game.
+func boxArtInto(src, root, key, stem string) string {
+	dir := filepath.Join(src, "theme", "boxart."+boxArtFolder(key))
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		ext := filepath.Ext(e.Name())
+		if !strings.EqualFold(strings.TrimSuffix(e.Name(), ext), stem) {
+			continue
+		}
+		rel := "covers/" + key + "/" + stem + ".box" + strings.ToLower(ext)
+		dst := filepath.Join(root, "数据", filepath.FromSlash(rel))
+		if _, err := os.Stat(dst); err != nil {
+			data, rerr := os.ReadFile(filepath.Join(dir, e.Name()))
+			if rerr != nil {
+				return ""
+			}
+			if merr := os.MkdirAll(filepath.Dir(dst), 0o755); merr != nil {
+				return ""
+			}
+			if werr := os.WriteFile(dst, data, 0o644); werr != nil {
+				return ""
+			}
+		}
+		return rel
+	}
+	return ""
+}
+
+// boxArtFolder is the spelling SimUI used for each machine's box covers:
+// "boxart.dos" and "boxart.PC98", the second in capitals.
+func boxArtFolder(key string) string {
+	if key == PC98Key {
+		return "PC98"
+	}
+	return key
 }
 
 // romNameParts is No-Intro's shape: the year, then the maker, in brackets.

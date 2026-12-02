@@ -68,7 +68,10 @@ func (s *Session) StartSound() {
 	if os.Getenv("GAMEROOM_NOAUDIO") != "" {
 		return
 	}
-	s.sndOnce.Do(func() { go s.soundLoop() })
+	s.sndOnce.Do(func() {
+		s.sndStarted.Store(true)
+		go s.soundLoop()
+	})
 }
 
 func (s *Session) soundLoop() {
